@@ -1,0 +1,21 @@
+{
+  "model": {
+    "embedding_provider": "ollama",
+    "embedding_api_url": "http://127.0.0.1:11434/api/embeddings",
+    "embedding_api_key": "",
+    "embedding_model_name": "nomic-embed-text",
+    "rerank_provider": "ollama",
+    "rerank_api_url": "http://127.0.0.1:11434/api/rerank",
+    "rerank_api_key": "",
+    "rerank_model_name": "ms-marco-MiniLM-L-6-v2"
+  },
+  "service": {
+    "ws_ip": "0.0.0.0",
+    "ws_port": 8888,
+    "backup_interval_hours": 24,
+    "vector_db_shard_threshold": 100000,
+    "recall_top_k": 5,
+    "recall_temperature": 0.7,
+    "recall_similarity_threshold": 0.5
+  }
+}

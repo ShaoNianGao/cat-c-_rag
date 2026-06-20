@@ -1,0 +1,1312 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAG System</title>
+<style>
+:root {
+  --bg: #0a0e1a; --panel: #151a2e; --panel2: #1f2540; --border: #2a3150;
+  --accent: #e91e63; --accent-glow: rgba(233,30,99,0.35);
+  --green: #00d9a3; --red: #ff5252; --yellow: #ffc107; --blue: #40c4ff; --cyan: #18ffff;
+  --text: #e8eaf6; --text-dim: #7986a5; --radius: 10px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'Segoe UI','Microsoft YaHei',sans-serif; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; position: relative; }
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background-image: url('/bg.png');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: 0.25;
+  pointer-events: none;
+  z-index: 0;
+}
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  background: linear-gradient(to bottom, rgba(10,14,26,0.75) 0%, rgba(21,26,46,0.8) 60%, rgba(233,30,99,0.1) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+::-webkit-scrollbar { width: 5px; } ::-webkit-scrollbar-track { background: transparent; } ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+/* ====== Login Overlay ====== */
+#loginOverlay { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(ellipse at 30% 20%, rgba(233,30,99,0.2), transparent 50%), radial-gradient(ellipse at 70% 80%, rgba(64,196,255,0.15), transparent 50%), var(--bg);
+  background-image: url('/bg.png');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+#loginOverlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 30% 20%, rgba(233,30,99,0.25), transparent 50%), radial-gradient(ellipse at 70% 80%, rgba(64,196,255,0.2), transparent 50%), rgba(10,14,26,0.75);
+  pointer-events: none;
+}
+#loginOverlay.hidden { display: none; }
+.login-card { width: 380px; background: rgba(21,26,46,0.92); backdrop-filter: blur(16px); border: 1px solid rgba(233,30,99,0.2); border-radius: 16px; padding: 40px 32px; text-align: center;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.5); }
+.login-avatar { width: 100px; height: 100px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--blue));
+  margin: 0 auto 16px; display: flex; align-items: center; justify-content: center; font-size: 36px; color: #fff;
+  box-shadow: 0 0 30px var(--accent-glow); overflow: hidden; border: 3px solid rgba(233,30,99,0.5); }
+.login-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.login-avatar-default { background-image: url('/avatar.png'); background-size: cover; background-position: center; }
+.login-card h2 { font-size: 22px; margin-bottom: 6px; }
+.login-card .subtitle { font-size: 13px; color: var(--text-dim); margin-bottom: 24px; }
+.login-card input { width: 100%; padding: 12px 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); font-size: 14px; outline: none; margin-bottom: 12px; transition: border-color 0.2s; }
+.login-card input:focus { border-color: var(--accent); }
+.login-card .btn-primary { width: 100%; padding: 12px; background: var(--accent); color: #fff; border: none; border-radius: 8px;
+  font-size: 15px; font-weight: 600; cursor: pointer; transition: all 0.2s; }
+.login-card .btn-primary:hover { filter: brightness(1.15); transform: translateY(-1px); }
+.login-card .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+.login-error { color: var(--red); font-size: 12px; margin-top: 8px; min-height: 18px; }
+
+/* ====== Main Layout ====== */
+#mainApp { display: none; height: 100vh; position: relative; z-index: 1; }
+#mainApp.active { display: flex; flex-direction: column; }
+.top-row { display: flex; flex: 1; overflow: hidden; }
+
+/* ====== Sidebar ====== */
+.sidebar { width: 200px; background: rgba(21,26,46,0.95); backdrop-filter: blur(10px); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; position: relative; z-index: 1; }
+.sidebar-brand { padding: 18px 16px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); }
+.sidebar-brand .logo { width: 36px; height: 36px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), #ff6b9d);
+  display: flex; align-items: center; justify-content: center; font-size: 16px; color: #fff; overflow: hidden; border: 2px solid rgba(233,30,99,0.3); }
+.sidebar-brand .logo img { width: 100%; height: 100%; object-fit: cover; }
+.sidebar-brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.5px; }
+.sidebar-brand h1 span { color: var(--accent); }
+.sidebar-nav { flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.nav-item { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; color: var(--text-dim); transition: all 0.15s; user-select: none; }
+.nav-item:hover { background: rgba(233,30,99,0.08); color: var(--text); }
+.nav-item.active { background: rgba(233,30,99,0.15); color: var(--accent); font-weight: 600; }
+.nav-item .icon { width: 20px; text-align: center; font-size: 15px; flex-shrink: 0; }
+.nav-sep { height: 1px; background: var(--border); margin: 6px 8px; }
+.sidebar-footer { padding: 10px 8px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; }
+
+/* ====== Content ====== */
+.content-area { flex: 1; overflow-y: auto; padding: 24px 28px; position: relative; z-index: 1; }
+.page { display: none; } .page.active { display: block; }
+.page-title { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+.page-desc { font-size: 13px; color: var(--text-dim); margin-bottom: 20px; }
+.card { background: rgba(21,26,46,0.85); backdrop-filter: blur(8px); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+.card h3 { font-size: 14px; font-weight: 600; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+.card h3 .dot { width: 6px; height: 6px; border-radius: 50%; }
+.row { display: flex; gap: 12px; } .row > * { flex: 1; }
+label.field-label { display: block; font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 5px; }
+input.inp, textarea.inp, select.inp { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 9px 12px; color: var(--text); font-size: 13px; outline: none; transition: border-color 0.2s; font-family: inherit; }
+input.inp:focus, textarea.inp:focus, select.inp:focus { border-color: var(--accent); }
+textarea.inp { resize: vertical; min-height: 80px; }
+.form-group { margin-bottom: 12px; }
+.btn { padding: 8px 20px; border: none; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 6px; }
+.btn:hover { filter: brightness(1.15); transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; filter: none; }
+.btn-accent { background: var(--accent); color: #fff; }
+.btn-green { background: var(--green); color: #fff; }
+.btn-red { background: var(--red); color: #fff; }
+.btn-blue { background: var(--blue); color: #fff; }
+.btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--text-dim); }
+.btn-ghost:hover { border-color: var(--accent); color: var(--text); }
+.btn-sm { padding: 5px 12px; font-size: 12px; border-radius: 6px; }
+
+/* Drop Zone */
+.drop-zone { border: 2px dashed var(--border); border-radius: 12px; padding: 36px 20px; text-align: center; cursor: pointer; transition: all 0.2s; position: relative; }
+.drop-zone:hover, .drop-zone.dragover { border-color: var(--accent); background: rgba(233,30,99,0.06); }
+.drop-zone .icon { font-size: 36px; margin-bottom: 8px; }
+.drop-zone p { font-size: 13px; color: var(--text-dim); }
+.drop-zone .hint { font-size: 11px; color: var(--text-dim); margin-top: 4px; opacity: 0.7; }
+.file-list { margin-top: 10px; max-height: 120px; overflow-y: auto; }
+.file-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--bg); border-radius: 6px; margin-bottom: 4px; font-size: 12px; }
+.file-item .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-item .fsize { color: var(--text-dim); flex-shrink: 0; }
+.file-item .fremove { color: var(--red); cursor: pointer; flex-shrink: 0; padding: 2px 4px; }
+
+/* Results */
+.result-card { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 8px; }
+.result-meta { display: flex; gap: 12px; font-size: 11px; color: var(--text-dim); margin-bottom: 6px; }
+.result-meta .score { color: var(--green); font-weight: 600; }
+.result-text { font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
+
+/* Console */
+.console-output { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; height: 360px;
+  overflow-y: auto; font-family: 'Cascadia Code','Fira Code','Consolas',monospace; font-size: 12px; line-height: 1.6; }
+.console-input-row { display: flex; gap: 8px; margin-top: 10px; }
+.console-input-row input { flex: 1; }
+.cmd-prompt { color: var(--accent); font-weight: 600; margin-right: 4px; }
+.cmd-out { color: var(--text); } .cmd-err { color: var(--red); } .cmd-info { color: var(--blue); }
+
+/* Env Config */
+.env-group { margin-bottom: 20px; }
+.env-group-title { font-size: 13px; font-weight: 700; color: var(--accent); margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+.env-row { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 10px; padding: 10px 14px; background: var(--bg); border-radius: 8px; border: 1px solid transparent; transition: border-color 0.2s; }
+.env-row:hover { border-color: var(--border); }
+.env-label { min-width: 160px; flex-shrink: 0; }
+.env-label .name { font-size: 13px; font-weight: 600; }
+.env-label .desc { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.env-label .key { font-size: 10px; color: var(--text-dim); font-family: monospace; opacity: 0.7; }
+.env-value { flex: 1; }
+.env-value input, .env-value select { width: 100%; }
+
+/* Docs */
+.doc-sidebar { width: 200px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; height: 500px; overflow-y: auto; flex-shrink: 0; }
+.doc-item { padding: 8px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--text-dim); transition: all 0.15s; margin-bottom: 2px; }
+.doc-item:hover { background: rgba(233,30,99,0.08); color: var(--text); }
+.doc-item.active { background: rgba(233,30,99,0.15); color: var(--accent); font-weight: 600; }
+.doc-content { flex: 1; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 20px 24px; height: 500px; overflow-y: auto; font-size: 14px; line-height: 1.8; }
+.doc-content h1 { font-size: 22px; margin: 16px 0 8px; color: var(--accent); }
+.doc-content h2 { font-size: 18px; margin: 14px 0 6px; color: var(--blue); }
+.doc-content h3 { font-size: 15px; margin: 12px 0 4px; color: var(--green); }
+.doc-content code { background: var(--bg); padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 12px; }
+.doc-content pre { background: var(--bg); padding: 12px; border-radius: 8px; overflow-x: auto; margin: 8px 0; }
+.doc-content pre code { background: none; padding: 0; }
+.doc-content ul, .doc-content ol { padding-left: 20px; margin: 8px 0; }
+.doc-content li { margin-bottom: 4px; }
+.doc-content blockquote { border-left: 3px solid var(--accent); padding-left: 12px; color: var(--text-dim); margin: 8px 0; }
+
+/* ====== Live Log Panel ====== */
+.log-panel { height: 160px; background: rgba(21,26,46,0.92); border-top: 1px solid var(--border); flex-shrink: 0; display: flex; flex-direction: column; transition: height 0.2s; }
+.log-panel.collapsed { height: 32px; overflow: hidden; }
+.log-bar { display: flex; align-items: center; gap: 8px; padding: 6px 14px; cursor: pointer; user-select: none; flex-shrink: 0; }
+.log-bar:hover { background: rgba(233,30,99,0.05); }
+.log-bar .title { font-size: 12px; font-weight: 600; color: var(--cyan); display: flex; align-items: center; gap: 6px; }
+.log-bar .title::before { content: ''; width: 4px; height: 12px; background: var(--cyan); border-radius: 2px; }
+.log-bar .count { font-size: 10px; color: var(--text-dim); background: var(--bg); padding: 1px 6px; border-radius: 8px; }
+.log-bar .arrow { margin-left: auto; font-size: 10px; color: var(--text-dim); transition: transform 0.2s; }
+.log-panel.collapsed .arrow { transform: rotate(-90deg); }
+.log-bar .btn-clear-log { background: none; border: none; color: var(--text-dim); font-size: 11px; cursor: pointer; padding: 2px 6px; border-radius: 4px; }
+.log-bar .btn-clear-log:hover { color: var(--red); }
+.log-scroll { flex: 1; overflow-y: auto; padding: 4px 14px; font-family: 'Cascadia Code','Fira Code','Consolas',monospace; font-size: 11px; line-height: 1.5; }
+.log-entry { padding: 2px 0; display: flex; gap: 8px; animation: logFadeIn 0.2s ease; }
+@keyframes logFadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+.log-time { color: var(--text-dim); flex-shrink: 0; min-width: 72px; }
+.log-tag { flex-shrink: 0; min-width: 56px; font-weight: 600; border-radius: 3px; padding: 0 4px; text-align: center; font-size: 10px; }
+.log-tag.info { color: var(--blue); } .log-tag.success { color: var(--green); } .log-tag.error { color: var(--red); }
+.log-tag.warn { color: var(--yellow); } .log-tag.ws { color: var(--accent); } .log-tag.system { color: var(--cyan); }
+.log-msg { flex: 1; word-break: break-all; color: var(--text); }
+
+/* Status bar */
+.status-bar { height: 28px; background: rgba(21,26,46,0.95); border-top: 1px solid var(--border); display: flex; align-items: center; padding: 0 14px; gap: 16px; font-size: 11px; color: var(--text-dim); flex-shrink: 0; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+.status-dot.online { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.status-item { display: flex; align-items: center; gap: 4px; }
+.status-right { margin-left: auto; display: flex; gap: 16px; }
+
+/* Toast */
+.toast-container { position: fixed; top: 20px; right: 20px; z-index: 10000; display: flex; flex-direction: column; gap: 8px; }
+.toast { padding: 10px 16px; border-radius: 8px; font-size: 13px; color: #fff; animation: toastIn 0.3s ease; min-width: 200px;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.4); display: flex; align-items: center; gap: 8px; }
+.toast.success { background: rgba(0,184,148,0.9); } .toast.error { background: rgba(225,112,85,0.9); }
+.toast.info { background: rgba(233,30,99,0.9); } .toast.warn { background: rgba(253,203,110,0.9); color: #333; }
+@keyframes toastIn { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
+
+/* Misc */
+.badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 600; }
+.badge-green { background: rgba(0,184,148,0.15); color: var(--green); }
+.badge-red { background: rgba(225,112,85,0.15); color: var(--red); }
+.badge-blue { background: rgba(116,185,255,0.15); color: var(--blue); }
+.empty-state { text-align: center; padding: 40px 20px; color: var(--text-dim); }
+.empty-state .icon { font-size: 40px; margin-bottom: 8px; opacity: 0.5; }
+.spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<!-- Toast Container -->
+<div class="toast-container" id="toastContainer"></div>
+
+<!-- ====== Login Overlay ====== -->
+<div id="loginOverlay">
+  <div class="login-card">
+    <div class="login-avatar" id="loginAvatar"><img src="/avatar.png" alt="Avatar" /></div>
+    <h2 id="loginTitle">RAG System</h2>
+    <p class="subtitle" id="loginSubtitle">知识库管理系统</p>
+    <input type="password" id="loginPassword" placeholder="请输入密码" autocomplete="off" />
+    <input type="password" id="loginPassword2" placeholder="确认密码（仅首次设置）" style="display:none" autocomplete="off" />
+    <button class="btn-primary" id="loginBtn" onclick="handleLogin()">登 录</button>
+    <div class="login-error" id="loginError"></div>
+  </div>
+</div>
+
+<!-- ====== Main App ====== -->
+<div id="mainApp">
+  <div class="top-row">
+    <!-- Sidebar -->
+    <div class="sidebar">
+      <div class="sidebar-brand">
+        <div class="logo" id="sidebarLogo"><img src="/avatar.png" alt="Logo" /></div>
+        <h1><span>RAG</span> System</h1>
+      </div>
+      <div class="sidebar-nav">
+        <div class="nav-item active" data-page="overview" onclick="switchPage('overview')"><span class="icon">📊</span>数据概览</div>
+        <div class="nav-sep"></div>
+        <div class="nav-item" data-page="ingest" onclick="switchPage('ingest')"><span class="icon">📥</span>入库操作</div>
+        <div class="nav-item" data-page="recall" onclick="switchPage('recall')"><span class="icon">🔍</span>召回检索</div>
+        <div class="nav-item" data-page="fileparse" onclick="switchPage('fileparse')"><span class="icon">📂</span>文件解析</div>
+        <div class="nav-sep"></div>
+        <div class="nav-item" data-page="backup" onclick="switchPage('backup')"><span class="icon">💾</span>备份管理</div>
+        <div class="nav-item" data-page="console" onclick="switchPage('console')"><span class="icon">🖥️</span>控制台</div>
+        <div class="nav-sep"></div>
+        <div class="nav-item" data-page="config" onclick="switchPage('config')"><span class="icon">⚙️</span>环境变量</div>
+        <div class="nav-item" data-page="docs" onclick="switchPage('docs')"><span class="icon">📄</span>文档</div>
+      </div>
+      <div class="sidebar-footer">
+        <div class="nav-item" onclick="handleLogout()"><span class="icon">🚪</span>退出登录</div>
+      </div>
+    </div>
+
+    <!-- Content Area -->
+    <div class="content-area">
+
+      <!-- ===== Overview Page ===== -->
+      <div class="page active" id="page-overview">
+        <div class="page-title">📊 数据概览</div>
+        <div class="page-desc">系统数据库状态、分片详情、性能统计一览</div>
+        <div class="row">
+          <div class="card" style="flex:1;">
+            <h3><span class="dot" style="background:var(--green)"></span>数据库状态</h3>
+            <div id="overviewDbStatus" style="font-size:13px;line-height:2;">
+              <div class="empty-state" style="padding:12px;"><div class="spinner"></div> 加载中...</div>
+            </div>
+          </div>
+          <div class="card" style="flex:1;">
+            <h3><span class="dot" style="background:var(--blue)"></span>召回统计</h3>
+            <div id="overviewRecallStats" style="font-size:13px;line-height:2;">
+              <div class="empty-state" style="padding:12px;"><div class="spinner"></div> 加载中...</div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--accent)"></span>分片详情</h3>
+          <div id="overviewShardList">
+            <div class="empty-state" style="padding:12px;"><p>点击下方刷新加载</p></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--yellow)"></span>线程管理器</h3>
+          <div id="overviewThreadStatus" style="font-size:13px;line-height:2;">
+            <div class="empty-state" style="padding:12px;"><p>点击下方刷新加载</p></div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-accent" onclick="loadOverview()">🔄 刷新全部</button>
+        </div>
+      </div>
+
+      <!-- ===== Ingest Page ===== -->
+      <div class="page" id="page-ingest">
+        <div class="page-title">📥 入库操作</div>
+        <div class="page-desc">上传文件或输入文本，将知识入库到向量数据库</div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--green)"></span>文件上传</h3>
+          <div class="drop-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+            <div class="icon">📁</div>
+            <p>拖拽文件到此处，或点击选择文件</p>
+            <p class="hint">支持 .txt .md .pdf .docx .epub 等格式</p>
+            <input type="file" id="fileInput" multiple style="display:none" onchange="handleFiles(this.files)" />
+          </div>
+          <div class="file-list" id="fileList"></div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--blue)"></span>文本输入</h3>
+          <div class="form-group">
+            <label class="field-label">文本内容</label>
+            <textarea class="inp" id="ingestText" rows="6" placeholder="输入要入库的文本内容..."></textarea>
+          </div>
+          <div class="row">
+            <div class="form-group"><label class="field-label">分类</label><input class="inp" id="ingestCategory" placeholder="如：技术文档" /></div>
+            <div class="form-group"><label class="field-label">来源</label><input class="inp" id="ingestSource" placeholder="如：manual" /></div>
+          </div>
+          <div class="row">
+            <div class="form-group"><label class="field-label">分块大小</label><input class="inp" id="ingestChunkSize" type="number" value="500" /></div>
+            <div class="form-group"><label class="field-label">分块重叠</label><input class="inp" id="ingestChunkOverlap" type="number" value="50" /></div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button class="btn btn-green" onclick="submitIngestText()">📤 入库文本</button>
+            <button class="btn btn-accent" onclick="submitIngestFiles()">📁 入库文件</button>
+            <button class="btn btn-ghost" onclick="clearIngestForm()">清空</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===== Recall Page ===== -->
+      <div class="page" id="page-recall">
+        <div class="page-title">🔍 召回检索</div>
+        <div class="page-desc">输入查询，从知识库中检索相关内容</div>
+        <div class="card">
+          <div class="form-group">
+            <label class="field-label">查询内容</label>
+            <textarea class="inp" id="recallQuery" rows="3" placeholder="输入你想查询的内容..."></textarea>
+          </div>
+          <div class="row">
+            <div class="form-group"><label class="field-label">Top K</label><input class="inp" id="recallTopK" type="number" value="5" /></div>
+            <div class="form-group"><label class="field-label">温度</label><input class="inp" id="recallTemp" type="number" value="0.7" step="0.1" /></div>
+            <div class="form-group"><label class="field-label">相似度阈值</label><input class="inp" id="recallThreshold" type="number" value="0.5" step="0.05" /></div>
+          </div>
+          <div class="row">
+            <div class="form-group"><label class="field-label">时间范围（起）</label><input class="inp" id="recallTimeFrom" type="datetime-local" /></div>
+            <div class="form-group"><label class="field-label">时间范围（止）</label><input class="inp" id="recallTimeTo" type="datetime-local" /></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <label style="font-size:12px;color:var(--text-dim);display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="recallRerank" checked /> 启用重排序
+            </label>
+            <label style="font-size:12px;color:var(--text-dim);display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="recallCache" checked /> 优先缓存查询
+            </label>
+            <label style="font-size:12px;color:var(--text-dim);display:flex;align-items:center;gap:4px;">
+              <input type="checkbox" id="recallDeep" /> 深度召回
+            </label>
+            <span style="font-size:11px;color:var(--text-dim);opacity:0.7;">深度模式自动禁用缓存</span>
+            <button class="btn btn-blue" onclick="submitRecall()" style="margin-left:auto;">🔍 检索</button>
+          </div>
+        </div>
+        <div class="card" id="recallResultsCard" style="display:none;">
+          <h3><span class="dot" style="background:var(--blue)"></span>检索结果 <span id="recallCount" class="badge badge-blue"></span></h3>
+          <div id="recallResults"></div>
+        </div>
+      </div>
+
+      <!-- ===== File Parse Page ===== -->
+      <div class="page" id="page-fileparse">
+        <div class="page-title">📂 文件解析</div>
+        <div class="page-desc">解析文件内容并预览分块结果，可直接入库</div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--cyan)"></span>文件路径</h3>
+          <div style="display:flex;gap:8px;">
+            <input class="inp" id="parseFilePath" placeholder="输入服务器上的文件绝对路径，如 /volume1/docs/article.txt" style="flex:1;" />
+            <button class="btn btn-blue" onclick="parseFile()">📋 解析预览</button>
+            <button class="btn btn-green" onclick="parseAndIngest()">📤 解析并入库</button>
+          </div>
+          <div style="margin-top:8px;font-size:11px;color:var(--text-dim);">
+            支持格式：.txt .md .pdf .docx .epub .csv .json .html .xml
+          </div>
+        </div>
+        <div class="card" id="parseResultCard" style="display:none;">
+          <h3><span class="dot" style="background:var(--green)"></span>解析结果 <span id="parseCount" class="badge badge-green"></span></h3>
+          <div id="parseResults" style="max-height:500px;overflow-y:auto;"></div>
+        </div>
+      </div>
+
+      <!-- ===== Backup Page ===== -->
+      <div class="page" id="page-backup">
+        <div class="page-title">💾 备份管理</div>
+        <div class="page-desc">配置 Alist 网盘备份，管理本地备份文件</div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--yellow)"></span>Alist 配置</h3>
+          <div class="form-group"><label class="field-label">Alist API 地址</label><input class="inp" id="alistApiUrl" placeholder="http://127.0.0.1:5244/api" /></div>
+          <div class="form-group"><label class="field-label">Alist Token</label><input class="inp" id="alistToken" type="password" placeholder="Alist 认证令牌" /></div>
+          <div class="row">
+            <div class="form-group"><label class="field-label">存储名称</label><input class="inp" id="alistStorage" placeholder="rag_backup" /></div>
+            <div class="form-group"><label class="field-label">远程路径</label><input class="inp" id="alistPath" placeholder="/rag_backup" /></div>
+          </div>
+          <div class="form-group"><label class="field-label">备份周期（小时）</label><input class="inp" id="alistInterval" type="number" value="24" /></div>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button class="btn btn-green" onclick="saveAlistConfig()">💾 保存配置</button>
+            <button class="btn btn-accent" onclick="triggerBackup()">📤 立即备份</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--blue)"></span>备份列表</h3>
+          <div id="backupList"><div class="empty-state"><div class="icon">📦</div><p>暂无备份记录</p></div></div>
+        </div>
+      </div>
+
+      <!-- ===== Console Page ===== -->
+      <div class="page" id="page-console">
+        <div class="page-title">🖥️ 控制台</div>
+        <div class="page-desc">通过 WebSocket 发送 JSON 命令，实时查看系统响应</div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--accent)"></span>命令执行</h3>
+          <div class="console-output" id="consoleOutput"></div>
+          <div class="console-input-row">
+            <span class="cmd-prompt">❯</span>
+            <input class="inp" id="consoleInput" placeholder="输入 JSON 命令，如 {&quot;action&quot;:&quot;status&quot;}" onkeydown="if(event.key==='Enter')sendConsoleCmd()" />
+            <button class="btn btn-accent btn-sm" onclick="sendConsoleCmd()">发送</button>
+            <button class="btn btn-ghost btn-sm" onclick="clearConsole()">清空</button>
+          </div>
+          <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('db_status')">📊 数据库状态</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('recall_stats')">📈 召回统计</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('thread_status')">🧵 线程状态</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('thread_tasks')">📋 任务列表</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('backup_list')">💾 备份列表</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('backup_status')">📦 备份状态</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('get_config')">⚙️ 获取配置</button>
+            <button class="btn btn-ghost btn-sm" onclick="quickCmd('db_rebuild')">🔧 重建索引</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--cyan)"></span>API 参数参考</h3>
+          <div style="font-size:12px;color:var(--text-dim);margin-bottom:12px;">所有命令格式: <code>{"action":"xxx", "data":{...}}</code> — 以下为各 action 的 data 参数说明</div>
+          <div id="apiRefContainer" style="max-height:500px;overflow-y:auto;"></div>
+        </div>
+      </div>
+
+      <!-- ===== Config Page ===== -->
+      <div class="page" id="page-config">
+        <div class="page-title">⚙️ 环境变量配置</div>
+        <div class="page-desc">查看和修改所有系统环境变量，修改后立即生效</div>
+        <div id="envConfigContainer"><div class="empty-state"><div class="spinner"></div> 加载中...</div></div>
+        <div style="display:flex;gap:8px;margin-top:16px;">
+          <button class="btn btn-green" onclick="saveEnvConfig()">💾 保存所有配置</button>
+          <button class="btn btn-ghost" onclick="loadEnvConfig()">🔄 重新加载</button>
+        </div>
+      </div>
+
+      <!-- ===== Docs Page ===== -->
+      <div class="page" id="page-docs">
+        <div class="page-title">📄 文档中心</div>
+        <div class="page-desc">查看系统文档和使用指南</div>
+        <div style="display:flex;gap:16px;">
+          <div class="doc-sidebar" id="docList">
+            <div class="empty-state" style="padding:20px 10px;"><p style="font-size:12px;">加载中...</p></div>
+          </div>
+          <div class="doc-content" id="docContent">
+            <div class="empty-state"><div class="icon">📄</div><p>选择左侧文档查看内容</p></div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ====== Live Log Panel ====== -->
+  <div class="log-panel" id="logPanel">
+    <div class="log-bar" onclick="toggleLogPanel()">
+      <span class="title">实时日志</span>
+      <span class="count" id="logCount">0</span>
+      <button class="btn-clear-log" onclick="event.stopPropagation();clearLogs()">清空</button>
+      <span class="arrow">▲</span>
+    </div>
+    <div class="log-scroll" id="logScroll"></div>
+  </div>
+
+  <!-- ====== Status Bar ====== -->
+  <div class="status-bar">
+    <div class="status-dot" id="statusDot"></div>
+    <span id="statusText">未连接</span>
+    <div class="status-right">
+      <span class="status-item">📦 分片: <b id="stShards">0</b></span>
+      <span class="status-item">📝 条目: <b id="stEntries">0</b></span>
+      <span class="status-item">💿 磁盘: <b id="stDisk">0 MB</b></span>
+      <span class="status-item">👥 在线: <b id="stOnline">0</b></span>
+      <span class="status-item" id="stUptime">⏱ 0s</span>
+    </div>
+  </div>
+</div>
+
+<script>
+// ====== Global State ======
+let authToken = localStorage.getItem('rag_token') || '';
+let ws = null;
+let wsReconnectTimer = null;
+let logEntries = [];
+let logCounter = 0;
+let selectedFiles = [];
+let needSetup = false;
+const MAX_LOG = 500;
+
+// ====== Toast ======
+function showToast(msg, type='info', duration=3000) {
+  const c = document.getElementById('toastContainer');
+  const t = document.createElement('div');
+  t.className = 'toast ' + type;
+  t.innerHTML = (type==='success'?'✅':type==='error'?'❌':type==='warn'?'⚠️':'ℹ️') + ' ' + msg;
+  c.appendChild(t);
+  setTimeout(() => { t.style.opacity='0'; t.style.transform='translateX(40px)'; setTimeout(() => t.remove(), 300); }, duration);
+}
+
+// ====== Auth ======
+async function checkAuth() {
+  try {
+    const res = await fetch('/api/auth/status');
+    const data = await res.json();
+    needSetup = data.needSetup;
+    if (data.authenticated) {
+      showMainApp();
+      return;
+    }
+    if (needSetup) {
+      document.getElementById('loginTitle').textContent = '首次设置';
+      document.getElementById('loginSubtitle').textContent = '请设置管理员密码（至少4位）';
+      document.getElementById('loginPassword2').style.display = 'block';
+      document.getElementById('loginBtn').textContent = '设置密码';
+    }
+  } catch(e) { showToast('无法连接服务器', 'error'); }
+}
+
+async function handleLogin() {
+  const pw = document.getElementById('loginPassword').value;
+  const pw2 = document.getElementById('loginPassword2').value;
+  const errEl = document.getElementById('loginError');
+  errEl.textContent = '';
+  if (!pw || pw.length < 4) { errEl.textContent = '密码至少4位'; return; }
+  if (needSetup && pw !== pw2) { errEl.textContent = '两次密码不一致'; return; }
+  const btn = document.getElementById('loginBtn');
+  btn.disabled = true; btn.textContent = '处理中...';
+  try {
+    const url = needSetup ? '/api/auth/setup' : '/api/auth/login';
+    const res = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({password: pw}) });
+    const data = await res.json();
+    if (data.success && data.token) {
+      authToken = data.token;
+      localStorage.setItem('rag_token', authToken);
+      showMainApp();
+      showToast(needSetup ? '密码设置成功！' : '登录成功！', 'success');
+    } else {
+      errEl.textContent = data.error || '操作失败';
+      btn.disabled = false; btn.textContent = needSetup ? '设置密码' : '登 录';
+    }
+  } catch(e) { errEl.textContent = '网络错误'; btn.disabled = false; btn.textContent = needSetup ? '设置密码' : '登 录'; }
+}
+
+async function handleLogout() {
+  try { await fetch('/api/auth/logout', {method:'POST', headers:{'Authorization':'Bearer '+authToken}}); } catch(e) {}
+  authToken = ''; localStorage.removeItem('rag_token');
+  if (ws) { ws.close(); ws = null; }
+  document.getElementById('loginOverlay').classList.remove('hidden');
+  document.getElementById('mainApp').classList.remove('active');
+  document.getElementById('loginPassword').value = '';
+  document.getElementById('loginPassword2').value = '';
+  needSetup = false;
+  document.getElementById('loginTitle').textContent = 'RAG System';
+  document.getElementById('loginSubtitle').textContent = '知识库管理系统';
+  document.getElementById('loginPassword2').style.display = 'none';
+  document.getElementById('loginBtn').textContent = '登 录';
+  document.getElementById('loginBtn').disabled = false;
+}
+
+function showMainApp() {
+  document.getElementById('loginOverlay').classList.add('hidden');
+  document.getElementById('mainApp').classList.add('active');
+  connectWs();
+  loadEnvConfig();
+  loadAlistConfig();
+  loadDocList();
+  loadOverview();
+  renderApiReference();
+  refreshStatus();
+}
+
+// ====== Page Navigation ======
+function switchPage(name) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-item[data-page]').forEach(n => n.classList.remove('active'));
+  const page = document.getElementById('page-' + name);
+  if (page) page.classList.add('active');
+  const nav = document.querySelector(`.nav-item[data-page="${name}"]`);
+  if (nav) nav.classList.add('active');
+}
+
+// ====== WebSocket ======
+function getWsUrl() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return proto + '//' + location.host;
+}
+
+function connectWs() {
+  if (ws && ws.readyState <= 1) return;
+  const url = getWsUrl();
+  addLog('system', '正在连接 WebSocket: ' + url);
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    document.getElementById('statusDot').classList.add('online');
+    document.getElementById('statusText').textContent = '已连接';
+    addLog('ws', 'WebSocket 连接成功');
+    if (wsReconnectTimer) { clearInterval(wsReconnectTimer); wsReconnectTimer = null; }
+  };
+  ws.onclose = () => {
+    document.getElementById('statusDot').classList.remove('online');
+    document.getElementById('statusText').textContent = '已断开';
+    addLog('error', 'WebSocket 连接断开，5秒后重连...');
+    if (!wsReconnectTimer) wsReconnectTimer = setInterval(() => { if (!authToken) { clearInterval(wsReconnectTimer); wsReconnectTimer = null; return; } connectWs(); }, 5000);
+  };
+  ws.onerror = (e) => { addLog('error', 'WebSocket 错误'); };
+  ws.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+      handleWsMessage(msg);
+    } catch(err) {
+      addLog('ws', '收到消息: ' + e.data);
+    }
+  };
+}
+
+function wsSend(params) {
+  if (!ws || ws.readyState !== 1) { showToast('WebSocket 未连接', 'error'); return false; }
+  // 后端协议: { action: "xxx", data: { ...params } }
+  const { action, ...rest } = params;
+  const msg = { action, data: rest };
+  ws.send(JSON.stringify(msg));
+  addLog('info', `发送 [${action}]`);
+  return true;
+}
+
+function handleWsMessage(msg) {
+  const action = msg.action || 'unknown';
+  const type = msg.type || '';
+  const data = msg.data || {};
+  const message = msg.message || '';
+
+  // Log based on type
+  if (type === 'error') {
+    addLog('error', `[${action}] ${message || JSON.stringify(data)}`);
+    showToast(message || '操作失败', 'error');
+  } else if (type === 'response') {
+    addLog('success', `[${action}] ${message || '操作成功'}`);
+  } else if (type === 'progress') {
+    addLog('info', `[${action}] ${message}`);
+  } else if (type === 'broadcast') {
+    addLog('system', `[${action}] ${message}`);
+  } else {
+    addLog('ws', `[${action}] ${message || JSON.stringify(msg).substring(0,200)}`);
+  }
+
+  // Handle specific action responses (data is nested inside msg.data)
+  if (action === 'recall' && type === 'response' && data.results) {
+    showRecallResults(data.results);
+  }
+  if (action === 'ingest' && type === 'response') {
+    showToast(message, 'success');
+  }
+  if (action === 'backup_list' && data.backups) {
+    showBackupList(data.backups);
+  }
+  if (action === 'db_delete' && type === 'response') {
+    showToast(message || '删除成功', 'success');
+  }
+  if (action === 'db_status' && type === 'response') {
+    renderDbStatus(data);
+  }
+  if (action === 'recall_stats' && type === 'response') {
+    renderRecallStats(data);
+  }
+  if (action === 'thread_status' && type === 'response') {
+    renderThreadStatus(data);
+  }
+  if (action === 'file_parse' && type === 'response') {
+    renderParseResults(data);
+    showToast(message || '解析完成', 'success');
+  }
+  if (action === 'file_ingest' && type === 'response') {
+    showToast(message || '入库完成', 'success');
+  }
+  if (action === 'console' && data.output) {
+    appendConsole(data.output, data.isError);
+  }
+
+  // Update status bar from any message
+  if (msg.onlineClients !== undefined) document.getElementById('stOnline').textContent = msg.onlineClients;
+  if (data.onlineClients !== undefined) document.getElementById('stOnline').textContent = data.onlineClients;
+  if (data.shardCount !== undefined) document.getElementById('stShards').textContent = data.shardCount;
+  if (data.totalEntries !== undefined) document.getElementById('stEntries').textContent = data.totalEntries;
+}
+
+// ====== Live Log ======
+function addLog(tag, msg) {
+  logCounter++;
+  const now = new Date();
+  const time = now.toTimeString().substring(0,8);
+  logEntries.push({time, tag, msg});
+  if (logEntries.length > MAX_LOG) logEntries.shift();
+  renderLog();
+  document.getElementById('logCount').textContent = logCounter;
+}
+
+function renderLog() {
+  const el = document.getElementById('logScroll');
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  el.innerHTML = logEntries.map(e =>
+    `<div class="log-entry"><span class="log-time">${e.time}</span><span class="log-tag ${e.tag}">${e.tag.toUpperCase()}</span><span class="log-msg">${escHtml(e.msg)}</span></div>`
+  ).join('');
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function clearLogs() { logEntries = []; document.getElementById('logScroll').innerHTML = ''; }
+function toggleLogPanel() { document.getElementById('logPanel').classList.toggle('collapsed'); }
+
+// ====== File Upload / Ingest ======
+const dropZone = document.getElementById('dropZone');
+dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('dragover'); });
+dropZone.addEventListener('dragleave', () => { dropZone.classList.remove('dragover'); });
+dropZone.addEventListener('drop', (e) => { e.preventDefault(); dropZone.classList.remove('dragover'); handleFiles(e.dataTransfer.files); });
+
+function handleFiles(fileList) {
+  for (const f of fileList) selectedFiles.push(f);
+  renderFileList();
+}
+
+function renderFileList() {
+  const el = document.getElementById('fileList');
+  if (selectedFiles.length === 0) { el.innerHTML = ''; return; }
+  el.innerHTML = selectedFiles.map((f,i) =>
+    `<div class="file-item"><span>📄</span><span class="fname">${escHtml(f.name)}</span><span class="fsize">${formatSize(f.size)}</span><span class="fremove" onclick="removeFile(${i})">✕</span></div>`
+  ).join('');
+}
+
+function removeFile(i) { selectedFiles.splice(i,1); renderFileList(); }
+function formatSize(b) { if(b<1024) return b+'B'; if(b<1048576) return (b/1024).toFixed(1)+'KB'; return (b/1048576).toFixed(1)+'MB'; }
+
+function submitIngestText() {
+  const text = document.getElementById('ingestText').value.trim();
+  if (!text) { showToast('请输入文本内容', 'warn'); return; }
+  const category = document.getElementById('ingestCategory').value.trim() || null;
+  const source = document.getElementById('ingestSource').value.trim() || 'manual';
+  addLog('info', '正在入库文本 (' + text.length + ' 字符)...');
+  wsSend({ action: 'ingest', text, source, category });
+}
+
+function submitIngestFiles() {
+  if (selectedFiles.length === 0) { showToast('请先选择文件', 'warn'); return; }
+  const source = document.getElementById('ingestSource').value.trim() || 'file_upload';
+  let processed = 0;
+  selectedFiles.forEach(f => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = reader.result;
+      addLog('info', `正在入库: ${f.name} (${formatSize(f.size)})`);
+      wsSend({ action: 'ingest', text, source: source + ':' + f.name });
+      processed++;
+      if (processed >= selectedFiles.length) { selectedFiles = []; renderFileList(); }
+    };
+    reader.readAsText(f);
+  });
+}
+
+function clearIngestForm() {
+  document.getElementById('ingestText').value = '';
+  document.getElementById('ingestCategory').value = '';
+  document.getElementById('ingestSource').value = '';
+  selectedFiles = []; renderFileList();
+}
+
+// ====== Recall ======
+function submitRecall() {
+  const query = document.getElementById('recallQuery').value.trim();
+  if (!query) { showToast('请输入查询内容', 'warn'); return; }
+  const deep = document.getElementById('recallDeep').checked;
+  const useCache = document.getElementById('recallCache').checked && !deep;
+  const timeFrom = document.getElementById('recallTimeFrom').value;
+  const timeTo = document.getElementById('recallTimeTo').value;
+  addLog('info', '正在检索: ' + query.substring(0,50) + '...');
+  const params = {
+    action: 'recall', query,
+    top_k: parseInt(document.getElementById('recallTopK').value) || 5,
+    temperature: parseFloat(document.getElementById('recallTemp').value) || 0.7,
+    threshold: parseFloat(document.getElementById('recallThreshold').value) || 0.5,
+    rerank: document.getElementById('recallRerank').checked,
+    deep_search: deep,
+    use_cache: useCache
+  };
+  if (timeFrom) params.time_from = new Date(timeFrom).toISOString();
+  if (timeTo) params.time_to = new Date(timeTo).toISOString();
+  wsSend(params);
+}
+
+function showRecallResults(results) {
+  const card = document.getElementById('recallResultsCard');
+  card.style.display = 'block';
+  document.getElementById('recallCount').textContent = results.length + ' 条结果';
+  const el = document.getElementById('recallResults');
+  if (!results.length) { el.innerHTML = '<div class="empty-state"><p>未找到相关结果</p></div>'; return; }
+  el.innerHTML = results.map((r,i) => {
+    const score = r.rerank_score || r.score || 0;
+    const scoreColor = score >= 0.7 ? 'var(--green)' : score >= 0.4 ? 'var(--yellow)' : 'var(--red)';
+    const meta = [];
+    if (r.source) meta.push('来源: ' + escHtml(r.source));
+    if (r.category) meta.push('分类: ' + escHtml(r.category));
+    if (r.shard_id) meta.push('分片: ' + escHtml(r.shard_id).substring(0,20));
+    if (r.text_length) meta.push(r.text_length + ' 字符');
+    if (r.chunk_index !== undefined && r.total_chunks) meta.push(`块 ${r.chunk_index+1}/${r.total_chunks}`);
+    return `<div class="result-card">
+      <div class="result-meta">
+        <span class="score" style="color:${scoreColor}">● ${(score*100).toFixed(1)}%</span>
+        ${r.vector_score ? '<span>向量: '+(r.vector_score*100).toFixed(1)+'%</span>' : ''}
+        ${meta.map(m => '<span>'+escHtml(m)+'</span>').join('')}
+        <span>#${i+1}</span>
+      </div>
+      <div class="result-text">${escHtml(r.text||'')}</div>
+      <div style="display:flex;gap:6px;margin-top:8px;justify-content:flex-end;">
+        <button class="btn btn-ghost btn-sm" onclick="copyText(this)" data-text="${escAttr(r.text||'')}">📋 复制</button>
+        ${r.id && r.shard_id ? `<button class="btn btn-red btn-sm" onclick="deleteEntry('${escAttr(r.shard_id)}','${escAttr(r.id)}',this)">🗑️ 删除</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function copyText(btn) {
+  const text = btn.dataset.text;
+  navigator.clipboard.writeText(text).then(() => {
+    btn.textContent = '✅ 已复制';
+    setTimeout(() => btn.textContent = '📋 复制', 1500);
+  });
+}
+
+function deleteEntry(shardId, entryId, btn) {
+  if (!confirm(`确定删除此条目？
+分片: ${shardId}
+ID: ${entryId}`)) return;
+  btn.disabled = true;
+  btn.textContent = '⏳ 删除中...';
+  addLog('warn', `正在删除: ${shardId}/${entryId}`);
+  wsSend({ action: 'db_delete', shard_id: shardId, entry_id: entryId });
+  // Visual feedback
+  const card = btn.closest('.result-card');
+  if (card) {
+    card.style.opacity = '0.4';
+    card.style.borderLeft = '3px solid var(--red)';
+  }
+}
+
+// ====== Backup ======
+function loadAlistConfig() {
+  // Will be populated from env config
+}
+
+function saveAlistConfig() {
+  const config = {
+    service: {
+      alist_api_url: document.getElementById('alistApiUrl').value,
+      alist_token: document.getElementById('alistToken').value,
+      alist_backup_storage_name: document.getElementById('alistStorage').value,
+      alist_backup_remote_path: document.getElementById('alistPath').value,
+      alist_backup_interval_hours: parseInt(document.getElementById('alistInterval').value) || 24
+    }
+  };
+  fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken}, body: JSON.stringify(config) })
+    .then(r => r.json()).then(d => { if(d.success) showToast('Alist 配置已保存','success'); else showToast(d.error||'保存失败','error'); })
+    .catch(e => showToast('网络错误','error'));
+}
+
+function triggerBackup() {
+  addLog('info', '正在触发备份...');
+  wsSend({ action: 'backup_now' });
+}
+
+function showBackupList(backups) {
+  const el = document.getElementById('backupList');
+  if (!backups || !backups.length) { el.innerHTML = '<div class="empty-state"><div class="icon">📦</div><p>暂无备份记录</p></div>'; return; }
+  el.innerHTML = backups.map(b =>
+    `<div class="file-item"><span>💾</span><span class="fname">${escHtml(b.name||b.filename||'backup')}</span><span class="fsize">${b.size?formatSize(b.size):''}</span><span style="color:var(--text-dim);font-size:11px;">${b.date||b.time||''}</span></div>`
+  ).join('');
+}
+
+// ====== Console ======
+function sendConsoleCmd() {
+  const input = document.getElementById('consoleInput');
+  const cmd = input.value.trim();
+  if (!cmd) return;
+  input.value = '';
+  appendConsole('<span class="cmd-prompt">❯ </span>' + escHtml(cmd), false);
+  try {
+    const parsed = JSON.parse(cmd);
+    wsSend(parsed);
+  } catch(e) {
+    wsSend({ action: 'console', command: cmd });
+  }
+}
+
+function quickCmd(action) {
+  document.getElementById('consoleInput').value = JSON.stringify({action});
+  sendConsoleCmd();
+}
+
+function appendConsole(text, isError) {
+  const el = document.getElementById('consoleOutput');
+  const div = document.createElement('div');
+  div.className = isError ? 'cmd-err' : 'cmd-out';
+  div.innerHTML = typeof text === 'string' ? text : '<pre>' + escHtml(JSON.stringify(text, null, 2)) + '</pre>';
+  el.appendChild(div);
+  el.scrollTop = el.scrollHeight;
+}
+
+function clearConsole() { document.getElementById('consoleOutput').innerHTML = ''; }
+
+// ====== Env Config ======
+let envDescriptions = [];
+let currentConfig = {};
+
+async function loadEnvConfig() {
+  try {
+    const res = await fetch('/api/config', { headers: { 'Authorization': 'Bearer ' + authToken } });
+    if (res.status === 401) { handleLogout(); return; }
+    const data = await res.json();
+    currentConfig = data.config || {};
+    envDescriptions = data.envDescriptions || [];
+    renderEnvConfig();
+    // Also populate Alist fields
+    if (currentConfig.service) {
+      const s = currentConfig.service;
+      document.getElementById('alistApiUrl').value = s.alist_api_url || '';
+      document.getElementById('alistToken').value = s.alist_token || '';
+      document.getElementById('alistStorage').value = s.alist_backup_storage_name || '';
+      document.getElementById('alistPath').value = s.alist_backup_remote_path || '';
+      document.getElementById('alistInterval').value = s.alist_backup_interval_hours || 24;
+    }
+  } catch(e) { showToast('加载配置失败', 'error'); }
+}
+
+function renderEnvConfig() {
+  const container = document.getElementById('envConfigContainer');
+  if (!envDescriptions.length) { container.innerHTML = '<div class="empty-state"><p>无配置项</p></div>'; return; }
+  // Group by group
+  const groups = {};
+  envDescriptions.forEach(env => {
+    if (!groups[env.group]) groups[env.group] = [];
+    groups[env.group].push(env);
+  });
+  // Get current values from config
+  const flatConfig = {};
+  if (currentConfig.model) Object.entries(currentConfig.model).forEach(([k,v]) => flatConfig[k] = v);
+  if (currentConfig.service) Object.entries(currentConfig.service).forEach(([k,v]) => flatConfig[k] = v);
+
+  let html = '';
+  for (const [groupName, envs] of Object.entries(groups)) {
+    html += `<div class="env-group"><div class="env-group-title">📌 ${escHtml(groupName)}</div>`;
+    envs.forEach(env => {
+      const configKey = envKeyToConfigKey(env.key);
+      const currentVal = flatConfig[configKey] !== undefined ? flatConfig[configKey] : '';
+      const inputType = env.type || 'text';
+      let inputHtml;
+      if (env.options) {
+        const opts = env.options.split(',');
+        inputHtml = `<select class="inp env-input" data-key="${configKey}">${opts.map(o => `<option value="${o}" ${o===String(currentVal)?'selected':''}>${o}</option>`).join('')}</select>`;
+      } else {
+        inputHtml = `<input class="inp env-input" data-key="${configKey}" type="${inputType}" value="${escAttr(String(currentVal))}" placeholder="${escAttr(env.default||'')}" />`;
+      }
+      html += `<div class="env-row">
+        <div class="env-label"><div class="name">${escHtml(env.label)}</div><div class="desc">${escHtml(env.desc)}</div><div class="key">${escHtml(env.key)}</div></div>
+        <div class="env-value">${inputHtml}</div>
+      </div>`;
+    });
+    html += '</div>';
+  }
+  container.innerHTML = html;
+}
+
+function envKeyToConfigKey(envKey) {
+  // RAG_EMBEDDING_PROVIDER → embedding_provider
+  return envKey.replace('RAG_', '').toLowerCase();
+}
+
+function saveEnvConfig() {
+  const inputs = document.querySelectorAll('.env-input');
+  const model = {}; const service = {};
+  const modelKeys = ['embedding_provider','embedding_api_url','embedding_api_key','embedding_model_name','rerank_provider','rerank_api_url','rerank_api_key','rerank_model_name'];
+  inputs.forEach(inp => {
+    const key = inp.dataset.key;
+    let val = inp.value;
+    if (inp.type === 'number') val = Number(val);
+    if (modelKeys.includes(key)) model[key] = val;
+    else service[key] = val;
+  });
+  const payload = {};
+  if (Object.keys(model).length) payload.model = model;
+  if (Object.keys(service).length) payload.service = service;
+  fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+authToken}, body: JSON.stringify(payload) })
+    .then(r => r.json()).then(d => {
+      if(d.success) { showToast('配置已保存','success'); addLog('success','配置更新成功: '+d.message); }
+      else showToast(d.error||'保存失败','error');
+    }).catch(e => showToast('网络错误','error'));
+}
+
+// ====== Docs ======
+async function loadDocList() {
+  const el = document.getElementById('docList');
+  // Try to fetch doc list from server
+  try {
+    const res = await fetch('/api/docs', { headers: { 'Authorization': 'Bearer ' + authToken } });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.docs && data.docs.length) {
+        el.innerHTML = data.docs.map((d,i) => `<div class="doc-item" onclick="loadDoc('${escAttr(d.name||d)}',this)">${escHtml(d.name||d)}</div>`).join('');
+        return;
+      }
+    }
+  } catch(e) {}
+  // Fallback: show placeholder docs
+  el.innerHTML = `
+    <div class="doc-item" onclick="loadDoc('README.md',this)">README.md</div>
+    <div class="doc-item" onclick="loadDoc('API.md',this)">API.md</div>
+    <div class="doc-item" onclick="loadDoc('DEPLOY.md',this)">DEPLOY.md</div>
+  `;
+}
+
+async function loadDoc(name, el) {
+  if (el) { document.querySelectorAll('.doc-item').forEach(d => d.classList.remove('active')); el.classList.add('active'); }
+  const content = document.getElementById('docContent');
+  content.innerHTML = '<div class="empty-state"><div class="spinner"></div> 加载中...</div>';
+  try {
+    const res = await fetch('/api/doc?name=' + encodeURIComponent(name), { headers: { 'Authorization': 'Bearer ' + authToken } });
+    if (res.ok) {
+      const data = await res.json();
+      content.innerHTML = renderMarkdown(data.content || data.text || '文档内容为空');
+    } else {
+      content.innerHTML = `<div class="empty-state"><div class="icon">📄</div><p>文档 ${escHtml(name)} 暂未创建</p><p style="font-size:12px;margin-top:8px;color:var(--text-dim);">将 .md 文件放入程序目录的 docs/ 文件夹即可在此查看</p></div>`;
+    }
+  } catch(e) { content.innerHTML = '<div class="empty-state"><p>加载失败</p></div>'; }
+}
+
+function renderMarkdown(md) {
+  // Simple markdown renderer
+  let html = md
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+    .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+    .replace(/```([\s\S]*?)```/g, '<pre><code>$1</code></pre>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/^> (.+)$/gm, '<blockquote>$1</blockquote>')
+    .replace(/^- (.+)$/gm, '<li>$1</li>')
+    .replace(/(<li>.*<\/li>)/s, '<ul>$1</ul>')
+    .replace(/^\d+\. (.+)$/gm, '<li>$1</li>')
+    .replace(/\n\n/g, '<br><br>')
+    .replace(/\n/g, '<br>');
+  return html;
+}
+
+// ====== Status ======
+async function refreshStatus() {
+  try {
+    const res = await fetch('/api/status', { headers: { 'Authorization': 'Bearer ' + authToken } });
+    if (res.ok) {
+      const d = await res.json();
+      document.getElementById('stShards').textContent = d.shardCount || 0;
+      document.getElementById('stEntries').textContent = d.totalEntries || 0;
+      document.getElementById('stOnline').textContent = d.onlineClients || 0;
+      const uptime = Math.floor(d.uptime || 0);
+      const h = Math.floor(uptime/3600), m = Math.floor((uptime%3600)/60), s = uptime%60;
+      document.getElementById('stUptime').textContent = '⏱ ' + (h>0?h+'h ':'') + (m>0?m+'m ':'') + s+'s';
+    }
+  } catch(e) {}
+  // Also request disk usage via WS
+  if (ws && ws.readyState === 1) wsSend({ action: 'db_status' });
+  setTimeout(refreshStatus, 15000);
+}
+
+function updateStatusFromMsg(d) {
+  if (d.shardCount !== undefined) document.getElementById('stShards').textContent = d.shardCount;
+  if (d.totalEntries !== undefined) document.getElementById('stEntries').textContent = d.totalEntries;
+  if (d.onlineClients !== undefined) document.getElementById('stOnline').textContent = d.onlineClients;
+}
+
+// ====== Overview (数据概览) ======
+function loadOverview() {
+  if (ws && ws.readyState === 1) {
+    wsSend({ action: 'db_status' });
+    wsSend({ action: 'recall_stats' });
+    wsSend({ action: 'thread_status' });
+  }
+}
+
+function renderDbStatus(data) {
+  const el = document.getElementById('overviewDbStatus');
+  if (!data) return;
+  const diskMB = data.disk_usage_mb || 0;
+  const diskStr = diskMB >= 1024 ? (diskMB/1024).toFixed(2)+' GB' : diskMB.toFixed(2)+' MB';
+  el.innerHTML = `
+    <div>📂 数据路径: <code>${escHtml(data.rag_path||'')}</code></div>
+    <div>📦 总分片数: <b>${data.total_shards||0}</b></div>
+    <div>📝 总条目数: <b>${data.total_entries||0}</b></div>
+    <div>💿 磁盘占用: <b style="color:var(--cyan)">${diskStr}</b></div>
+  `;
+  // Update status bar disk
+  document.getElementById('stDisk').textContent = diskStr;
+  // Render shard list
+  const shardEl = document.getElementById('overviewShardList');
+  if (data.shards && data.shards.length) {
+    shardEl.innerHTML = data.shards.map(s => {
+      const ro = s.is_readonly ? '<span class="badge badge-red">只读</span>' : '<span class="badge badge-green">可写</span>';
+      return `<div class="env-row">
+        <div class="env-label"><div class="name">${escHtml(s.id)}</div><div class="desc">创建: ${escHtml(s.created_at||'')} | 更新: ${escHtml(s.updated_at||'')}</div></div>
+        <div class="env-value" style="text-align:right;"><b>${s.entry_count}</b> 条 ${ro}</div>
+      </div>`;
+    }).join('');
+  } else {
+    shardEl.innerHTML = '<div class="empty-state" style="padding:12px;"><p>暂无分片数据</p></div>';
+  }
+}
+
+function renderRecallStats(data) {
+  const el = document.getElementById('overviewRecallStats');
+  if (!data) return;
+  const cfg = data.recall_config || {};
+  el.innerHTML = `
+    <div>🔢 总向量数: <b>${data.total_vectors||0}</b></div>
+    <div>📦 分片数: <b>${data.total_shards||0}</b></div>
+    <div>⚡ SIMD: <b style="color:var(--green)">${data.simd_support||'N/A'}</b></div>
+    <div>🎯 Top-K: <b>${cfg.top_k||5}</b> | 阈值: <b>${cfg.threshold||0.5}</b> | 温度: <b>${cfg.temperature||0.7}</b></div>
+  `;
+  // Also render shard vector details
+  if (data.shards && data.shards.length) {
+    el.innerHTML += '<div style="margin-top:8px;font-size:11px;color:var(--text-dim);border-top:1px solid var(--border);padding-top:8px;">';
+    data.shards.forEach(s => {
+      el.innerHTML += `<div>📊 ${escHtml(s.shard_id)}: ${s.vector_count} 向量, ${s.vector_dim}维, ${s.vector_data_mb}MB (${s.simd_mode})</div>`;
+    });
+    el.innerHTML += '</div>';
+  }
+}
+
+function renderThreadStatus(data) {
+  const el = document.getElementById('overviewThreadStatus');
+  if (!data) return;
+  el.innerHTML = `
+    <div>🔧 写并发: <b>${data.write_concurrency||0}</b> | 读并发: <b>${data.read_concurrency||0}</b></div>
+    <div>📋 活跃任务: <b>${data.active_tasks||0}</b> | 队列中: <b>${data.queued_tasks||0}</b></div>
+    <div>✅ 已完成: <b>${data.completed_tasks||0}</b> | ❌ 失败: <b>${data.failed_tasks||0}</b></div>
+  `;
+}
+
+// ====== File Parse (文件解析) ======
+function parseFile() {
+  const path = document.getElementById('parseFilePath').value.trim();
+  if (!path) { showToast('请输入文件路径', 'warn'); return; }
+  addLog('info', '正在解析文件: ' + path);
+  wsSend({ action: 'file_parse', file_path: path });
+}
+
+function parseAndIngest() {
+  const path = document.getElementById('parseFilePath').value.trim();
+  if (!path) { showToast('请输入文件路径', 'warn'); return; }
+  if (!confirm(`确认解析并入库此文件？
+${path}`)) return;
+  addLog('info', '正在解析并入库: ' + path);
+  wsSend({ action: 'file_ingest', file_path: path });
+}
+
+function renderParseResults(data) {
+  const card = document.getElementById('parseResultCard');
+  card.style.display = 'block';
+  const sections = data.sections || [];
+  document.getElementById('parseCount').textContent = sections.length + ' 个段落';
+  const el = document.getElementById('parseResults');
+  if (!sections.length) { el.innerHTML = '<div class="empty-state"><p>解析结果为空</p></div>'; return; }
+  el.innerHTML = sections.map((s,i) => {
+    const text = s.text || s.content || '';
+    const len = text.length;
+    return `<div class="result-card">
+      <div class="result-meta">
+        <span class="score">${len} 字符</span>
+        ${s.type?'<span>类型: '+escHtml(s.type)+'</span>':''}
+        ${s.title?'<span>'+escHtml(s.title)+'</span>':''}
+        <span>#${i+1}</span>
+      </div>
+      <div class="result-text" style="max-height:120px;overflow:hidden;">${escHtml(text.substring(0,500))}${text.length>500?'...':''}</div>
+    </div>`;
+  }).join('');
+}
+
+// ====== API Reference (控制台参数文档) ======
+function renderApiReference() {
+  const apis = [
+    { group: '嵌入模型', items: [
+      { action: 'test_embedding', desc: '测试词嵌入 API 连接', params: [] },
+      { action: 'embedding', desc: '获取单条文本的向量', params: [['text','string','要向量化的文本']] },
+      { action: 'embedding_batch', desc: '批量获取文本向量', params: [['texts','string[]','文本数组']] },
+    ]},
+    { group: '重排序', items: [
+      { action: 'test_rerank', desc: '测试重排序 API 连接', params: [] },
+      { action: 'rerank', desc: '对文档列表进行重排序', params: [['query','string','查询文本'],['documents','string[]','文档数组'],['top_k','number','返回数量(默认5)']] },
+    ]},
+    { group: '配置', items: [
+      { action: 'get_config', desc: '获取当前完整配置', params: [] },
+      { action: 'update_config', desc: '更新配置（部分更新）', params: [['data','object','要更新的配置字段，如 {"recall_top_k":10}']] },
+    ]},
+    { group: '入库', items: [
+      { action: 'ingest', desc: '文本入库（自动分块+向量化）', params: [['text','string','要入库的文本'],['source','string','来源标识(默认direct)']] },
+      { action: 'ingest_batch', desc: '批量文本入库', params: [['texts','string[]','文本数组'],['source','string','来源标识']] },
+      { action: 'ingest_single', desc: '单条入库（不分块）', params: [['text','string','单条文本']] },
+      { action: 'file_ingest', desc: '文件入库（自动解析+分块+向量化）', params: [['file_path','string','服务器上的文件绝对路径']] },
+      { action: 'file_ingest_batch', desc: '批量文件入库', params: [['file_paths','string[]','文件路径数组']] },
+    ]},
+    { group: '数据库', items: [
+      { action: 'db_status', desc: '获取数据库状态（分片/条目/磁盘占用）', params: [] },
+      { action: 'db_index', desc: '获取主索引详情', params: [] },
+      { action: 'db_delete', desc: '软删除条目', params: [['shard_id','string','分片ID'],['entry_id','string','条目ID']] },
+      { action: 'db_rebuild', desc: '重建索引（空=全部，指定=单个分片）', params: [['shard_id','string(可选)','分片ID，留空重建全部']] },
+      { action: 'db_read', desc: '读取单条向量+文本', params: [['shard_id','string','分片ID'],['entry_id','string','条目ID']] },
+    ]},
+    { group: '文件解析', items: [
+      { action: 'file_parse', desc: '解析文件并返回段落（不入庫）', params: [['file_path','string','文件路径']] },
+      { action: 'file_audit', desc: '文件质量审核', params: [['file_path','string','文件路径']] },
+    ]},
+    { group: '召回检索', items: [
+      { action: 'recall', desc: '完整召回（向量化→检索→重排序）', params: [['query','string','查询文本'],['top_k','number','返回条数'],['threshold','number','相似度阈值'],['rerank','bool','是否重排序'],['use_cache','bool','使用缓存'],['deep_search','bool','深度搜索(跳过缓存)']] },
+      { action: 'recall_direct', desc: '直接检索指定分片（调试用）', params: [['shard_id','string','分片ID'],['top_k','number','返回条数']] },
+      { action: 'recall_stats', desc: '获取召回统计（向量数/分片/SIMD）', params: [] },
+    ]},
+    { group: '线程管理', items: [
+      { action: 'thread_status', desc: '获取线程管理器状态', params: [] },
+      { action: 'thread_tasks', desc: '获取当前任务列表', params: [] },
+      { action: 'thread_cancel', desc: '取消任务', params: [['task_id','string','任务ID']] },
+      { action: 'thread_adjust', desc: '调整写并发数', params: [['max_write_concurrency','number','新的最大并发数(1-32)']] },
+    ]},
+    { group: '备份', items: [
+      { action: 'backup_now', desc: '立即执行备份', params: [['force_full','bool','是否强制全量备份']] },
+      { action: 'backup_list', desc: '列出所有备份', params: [] },
+      { action: 'backup_restore', desc: '从备份恢复', params: [['remote_path','string','远程备份文件路径']] },
+      { action: 'backup_cleanup', desc: '清理旧备份', params: [['keep_count','number','保留最近N个(默认10)']] },
+      { action: 'backup_status', desc: '获取备份状态', params: [] },
+    ]},
+    { group: '性能', items: [
+      { action: 'vector_benchmark', desc: '向量性能基准测试', params: [['dimension','number','维度(默认768)'],['count','number','向量数(默认1000)'],['iterations','number','迭代次数(默认100)']] },
+    ]},
+  ];
+  const el = document.getElementById('apiRefContainer');
+  let html = '';
+  apis.forEach(g => {
+    html += `<div class="env-group"><div class="env-group-title">📌 ${g.group}</div>`;
+    g.items.forEach(item => {
+      html += `<div class="env-row" style="cursor:pointer;" onclick="fillCmd('${item.action}',${JSON.stringify(item.params).replace(/"/g,'&quot;')})">
+        <div class="env-label" style="min-width:180px;">
+          <div class="name"><code style="color:var(--accent)">${item.action}</code></div>
+          <div class="desc">${item.desc}</div>
+        </div>
+        <div class="env-value" style="font-size:11px;">
+          ${item.params.length ? item.params.map(p => `<div><code style="color:var(--cyan)">${p[0]}</code> <span style="color:var(--text-dim)">${p[1]}</span> — ${p[2]}</div>`).join('') : '<span style="color:var(--text-dim)">无参数</span>'}
+        </div>
+      </div>`;
+    });
+    html += '</div>';
+  });
+  el.innerHTML = html;
+}
+
+function fillCmd(action, params) {
+  const data = {};
+  params.forEach(p => {
+    if (p[1] === 'string') data[p[0]] = '';
+    else if (p[1] === 'number') data[p[0]] = 0;
+    else if (p[1] === 'bool') data[p[0]] = true;
+    else if (p[1] === 'string[]') data[p[0]] = [];
+    else if (p[1].includes('可选')) data[p[0]] = '';
+    else data[p[0]] = '';
+  });
+  const cmd = params.length ? JSON.stringify({action, data}, null, 2) : JSON.stringify({action});
+  document.getElementById('consoleInput').value = cmd;
+  switchPage('console');
+}
+
+// ====== Utils ======
+function escHtml(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function escAttr(s) { return s.replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+
+// ====== Init ======
+document.getElementById('loginPassword').addEventListener('keydown', e => { if(e.key==='Enter') handleLogin(); });
+document.getElementById('loginPassword2').addEventListener('keydown', e => { if(e.key==='Enter') handleLogin(); });
+checkAuth();
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- 唯一框架声明，不要 TargetFrameworkVersion -->
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>rag库</RootNamespace>
+    <AssemblyName>rag库</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="FaissNet" Version="1.1.0" />
+  </ItemGroup>
+
+  <!-- 这里放你所有 NuGet 包，示例 -->
+</Project>

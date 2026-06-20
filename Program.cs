@@ -1,0 +1,1829 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
+using RagSystem.Config;
+using RagSystem.Ws;
+using RagSystem.Embedding;
+using RagSystem.Rerank;
+using RagSystem.Shard;
+using RagSystem.Ingest;
+using RagSystem.Threading;
+using RagSystem.Unstructured;
+using RagSystem.Backup;
+
+
+namespace rag库
+{
+    internal class Program
+    {
+        static async Task Main(string[] args)
+        {
+            // 0. Daemon 模式：检测到 --daemon 或 -d 参数时自动后台运行
+            if (args.Any(a => a == "--daemon" || a == "-d"))
+            {
+                // 检查是否已经是后台进程（通过环境变量判断）
+                if (Environment.GetEnvironmentVariable("RAG_DAEMON") != "1")
+                {
+                    var exePath = Environment.ProcessPath ?? 
+                                  Process.GetCurrentProcess().MainModule?.FileName ?? 
+                                  args[0];
+                    
+                    var otherArgs = args.Where(a => a != "--daemon" && a != "-d").ToArray();
+                    var argsStr = otherArgs.Length > 0 ? string.Join(" ", otherArgs) : "";
+                    
+                    Console.WriteLine($"[Daemon] 正在启动后台进程...");
+                    Console.WriteLine($"[Daemon] 程序路径: {exePath}");
+                    Console.WriteLine($"[Daemon] 日志文件: rag.log");
+                    
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = exePath,
+                        Arguments = argsStr,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        WorkingDirectory = Path.GetDirectoryName(exePath) ?? ".",
+                    };
+                    psi.EnvironmentVariables["RAG_DAEMON"] = "1";
+                    psi.EnvironmentVariables["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = 
+                        Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") ?? "/tmp/dotnet_extract";
+                    
+                    try
+                    {
+                        var proc = Process.Start(psi);
+                        if (proc != null)
+                        {
+                            Console.WriteLine($"[Daemon] ✅ 后台进程已启动 (PID: {proc.Id})");
+                            Console.WriteLine($"[Daemon] 查看日志: tail -f rag.log");
+                            Console.WriteLine($"[Daemon] 停止服务: kill {proc.Id}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[Daemon] ❌ 启动后台进程失败: {ex.Message}");
+                        Environment.Exit(1);
+                    }
+                    
+                    // 前台进程退出
+                    return;
+                }
+                else
+                {
+                    Console.WriteLine("[Daemon] 已是后台进程，正常启动");
+                }
+            }
+            
+            // 密码重置：--reset-password <新密码> 或 --reset-password (清空密码)
+            if (args.Any(a => a == "--reset-password" || a == "-rp"))
+            {
+                ConfigManager.Instance.Initialize();
+                var rpIndex = Array.FindIndex(args, a => a == "--reset-password" || a == "-rp");
+                string? newPassword = (rpIndex + 1 < args.Length && !args[rpIndex + 1].StartsWith("-")) ? args[rpIndex + 1] : null;
+
+                if (newPassword != null && newPassword.Length >= 4)
+                {
+                    ConfigManager.Instance.Config.WebUI!.PasswordHash = Sha256Hash(newPassword);
+                    ConfigManager.Instance.SaveConfigPublic();
+                    Console.WriteLine($"[Auth] ✅ 密码已重置为新密码");
+                }
+                else if (newPassword != null && newPassword.Length < 4)
+                {
+                    Console.WriteLine("[Auth] ❌ 密码至少4位，重置失败");
+                    Environment.Exit(1);
+                    return;
+                }
+                else
+                {
+                    ConfigManager.Instance.Config.WebUI!.PasswordHash = "";
+                    ConfigManager.Instance.SaveConfigPublic();
+                    Console.WriteLine("[Auth] ✅ 密码已清空，下次访问将进入首次设置模式");
+                }
+                Environment.Exit(0);
+                return;
+            }
+
+            // 1. 初始化配置
+            ConfigManager.Instance.Initialize();
+
+            // 2. 初始化分片管理器（确保 rag/ 目录和 index.json 存在）
+            ShardManager.Instance.Initialize();
+
+            // 2.5. 启动向量缓存空闲监控（按需加载 + 自动注销）
+            VectorMemoryCache.StartIdleMonitor();
+
+            // 3. 注册词嵌入相关 Action
+            RegisterEmbeddingActions();
+
+            // 4. 注册重排序相关 Action
+            RegisterRerankActions();
+
+            // 5. 注册配置管理 Action
+            RegisterConfigActions();
+
+            // 6. 注册入库与分片管理 Action
+            RegisterIngestActions();
+
+            // 6.5. 注册非结构化文件处理 Action
+            RegisterUnstructuredActions();
+
+            // 7. 注册向量召回检索 Action
+            RegisterRecallActions();
+
+            // 8. 注册线程管理器 Action
+            RegisterThreadPoolActions();
+
+            // 9. 注册 Alist 备份 Action
+            RegisterBackupActions();
+
+            // 9.5. 启动自动备份调度器（如果配置了 Alist）
+            StartBackupScheduler();
+
+            // 10. 启动 WebSocket 服务
+            await WsServer.Instance.StartAsync();
+
+            // 9. 主线程保持运行，输入 quit 可退出
+            Console.WriteLine("输入 quit 退出程序...");
+            while (true)
+            {
+                string? input = Console.ReadLine();
+                if (input?.Trim().ToLower() == "quit")
+                    break;
+            }
+
+            // 10. 优雅关闭
+            await WsServer.Instance.StopAsync();
+            Console.WriteLine("程序已退出。");
+        }
+
+        /// <summary>
+        /// 注册词嵌入模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterEmbeddingActions()
+        {
+            // test_embedding: 测试词嵌入接口连接
+            WsServer.Instance.Router.Register("test_embedding", async (request, client) =>
+            {
+                Console.WriteLine("[Action] test_embedding: 测试词嵌入接口连接");
+                await client.SendProgressAsync("test_embedding", "正在测试词嵌入接口...");
+
+                var result = await EmbeddingService.Instance.TestConnectionAsync();
+
+                return new WsResponse
+                {
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        provider = result.Provider,
+                        api_url = result.ApiUrl,
+                        model_name = result.ModelName,
+                        vector_dimension = result.VectorDimension
+                    }
+                };
+            });
+
+            // embedding: 获取文本向量
+            WsServer.Instance.Router.Register("embedding", async (request, client) =>
+            {
+                var text = request.Data?.GetProperty("text").GetString() ?? "";
+
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 text 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] embedding: 获取文本向量 (长度: {text.Length})");
+                await client.SendProgressAsync("embedding", "正在生成向量...");
+
+                try
+                {
+                    var embedding = await EmbeddingService.Instance.GetEmbeddingAsync(text);
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"向量生成成功，维度: {embedding.Length}",
+                        Data = new
+                        {
+                            text_length = text.Length,
+                            vector_dimension = embedding.Length,
+                            vector = embedding
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"向量生成失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // embedding_batch: 批量获取文本向量
+            WsServer.Instance.Router.Register("embedding_batch", async (request, client) =>
+            {
+                var textsElement = request.Data?.GetProperty("texts");
+                if (textsElement == null || textsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 texts 数组参数"
+                    };
+                }
+
+                var texts = new List<string>();
+                foreach (var item in textsElement.Value.EnumerateArray())
+                {
+                    var str = item.GetString();
+                    if (str != null)
+                    {
+                        texts.Add(str);
+                    }
+                }
+
+                if (texts.Count == 0)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "texts 数组为空"
+                    };
+                }
+
+                Console.WriteLine($"[Action] embedding_batch: 批量生成向量 (数量: {texts.Count})");
+                await client.SendProgressAsync("embedding_batch", $"正在生成 {texts.Count} 个向量...");
+
+                try
+                {
+                    var embeddings = await EmbeddingService.Instance.GetEmbeddingsAsync(texts);
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"批量向量生成成功，共 {embeddings.Count} 个",
+                        Data = new
+                        {
+                            count = embeddings.Count,
+                            vector_dimension = embeddings.Count > 0 ? embeddings[0].Length : 0,
+                            vectors = embeddings
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"批量向量生成失败: {ex.Message}"
+                    };
+                }
+            });
+        }
+
+        /// <summary>
+        /// 注册重排序模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterRerankActions()
+        {
+            // test_rerank: 测试重排序接口连接
+            WsServer.Instance.Router.Register("test_rerank", async (request, client) =>
+            {
+                Console.WriteLine("[Action] test_rerank: 测试重排序接口连接");
+                await client.SendProgressAsync("test_rerank", "正在测试重排序接口...");
+
+                var result = await RerankService.Instance.TestConnectionAsync();
+
+                return new WsResponse
+                {
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        provider = result.Provider,
+                        api_url = result.ApiUrl,
+                        model_name = result.ModelName,
+                        result_count = result.ResultCount
+                    }
+                };
+            });
+
+            // rerank: 对文档进行重排序
+            WsServer.Instance.Router.Register("rerank", async (request, client) =>
+            {
+                var query = request.Data?.GetProperty("query").GetString() ?? "";
+                var documentsElement = request.Data?.GetProperty("documents");
+                var topK = request.Data?.TryGetProperty("top_k", out var tk) == true
+                    ? tk.GetInt32() : 5;
+
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 query 参数"
+                    };
+                }
+
+                if (documentsElement == null || documentsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 documents 数组参数"
+                    };
+                }
+
+                var documents = new List<string>();
+                foreach (var item in documentsElement.Value.EnumerateArray())
+                {
+                    var str = item.GetString();
+                    if (str != null)
+                    {
+                        documents.Add(str);
+                    }
+                }
+
+                if (documents.Count == 0)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "documents 数组为空"
+                    };
+                }
+
+                Console.WriteLine($"[Action] rerank: 重排序 (查询: {query}, 文档数: {documents.Count})");
+                await client.SendProgressAsync("rerank", $"正在对 {documents.Count} 个文档进行重排序...");
+
+                try
+                {
+                    var results = await RerankService.Instance.RerankAsync(query, documents, topK);
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"重排序完成，返回 {results.Count} 条结果",
+                        Data = new
+                        {
+                            query = query,
+                            document_count = documents.Count,
+                            result_count = results.Count,
+                            results = results.Select(r => new
+                            {
+                                index = r.Index,
+                                document = r.Document,
+                                score = r.Score
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"重排序失败: {ex.Message}"
+                    };
+                }
+            });
+        }
+
+        /// <summary>
+        /// 注册配置管理模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterConfigActions()
+        {
+            // get_config: 获取当前完整配置
+            WsServer.Instance.Router.Register("get_config", async (request, client) =>
+            {
+                Console.WriteLine("[Action] get_config: 获取当前配置");
+
+                var config = ConfigManager.Instance.Config;
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = "获取配置成功",
+                    Data = new
+                    {
+                        model = new
+                        {
+                            embedding_provider = config.Model.EmbeddingProvider,
+                            embedding_api_url = config.Model.EmbeddingApiUrl,
+                            embedding_api_key = config.Model.EmbeddingApiKey,
+                            embedding_model_name = config.Model.EmbeddingModelName,
+                            rerank_provider = config.Model.RerankProvider,
+                            rerank_api_url = config.Model.RerankApiUrl,
+                            rerank_api_key = config.Model.RerankApiKey,
+                            rerank_model_name = config.Model.RerankModelName
+                        },
+                        service = new
+                        {
+                            ws_ip = config.Service.WsIp,
+                            ws_port = config.Service.WsPort,
+                            backup_interval_hours = config.Service.BackupIntervalHours,
+                            vector_db_shard_threshold = config.Service.VectorDbShardThreshold,
+                            recall_top_k = config.Service.RecallTopK,
+                            recall_temperature = config.Service.RecallTemperature,
+                            recall_similarity_threshold = config.Service.RecallSimilarityThreshold,
+                            chunk_size = config.Service.ChunkSize,
+                            chunk_overlap = config.Service.ChunkOverlap
+                        }
+                    }
+                };
+            });
+
+            // update_config: 更新配置并保存
+            WsServer.Instance.Router.Register("update_config", async (request, client) =>
+            {
+                Console.WriteLine("[Action] update_config: 更新配置");
+
+                if (request.Data == null)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 data 参数，需提供要更新的配置字段"
+                    };
+                }
+
+                // 将 data 部分序列化回 JSON 字符串
+                string updateJson = request.Data.Value.GetRawText();
+
+                string result = ConfigManager.Instance.UpdateAndSaveConfig(updateJson);
+                bool success = result.StartsWith("配置更新成功");
+
+                return new WsResponse
+                {
+                    Type = success ? "response" : "error",
+                    Message = result
+                };
+            });
+        }
+
+        /// <summary>
+        /// 注册入库与分片管理模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterIngestActions()
+        {
+            // ingest: 单条文本入库（自动分块）
+            WsServer.Instance.Router.Register("ingest", async (request, client) =>
+            {
+                var text = request.Data?.TryGetProperty("text", out var t) == true
+                    ? t.GetString() ?? "" : "";
+                var source = request.Data?.TryGetProperty("source", out var s) == true
+                    ? s.GetString() ?? "direct" : "direct";
+
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 text 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] ingest: 文本入库 (长度={text.Length}, 来源={source})");
+                await client.SendProgressAsync("ingest", $"开始入库，文本长度: {text.Length}");
+
+                try
+                {
+                    var result = await IngestService.Instance.IngestWithChunksAsync(text, source, client);
+
+                    return new WsResponse
+                    {
+                        Type = result.Success ? "response" : "error",
+                        Message = result.Message,
+                        Data = new
+                        {
+                            success = result.Success,
+                            inserted = result.Inserted,
+                            skipped = result.Skipped,
+                            total_chunks = result.TotalChunks,
+                            source = result.Source,
+                            entries = result.Entries.Select(e => new
+                            {
+                                id = e.Id,
+                                shard = e.Shard,
+                                hash = e.Hash,
+                                vector_dim = e.VectorDimension,
+                                text_length = e.TextLength,
+                                chunk_index = e.ChunkIndex,
+                                total_chunks = e.TotalChunks
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"入库失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // ingest_batch: 批量独立文本入库
+            WsServer.Instance.Router.Register("ingest_batch", async (request, client) =>
+            {
+                var textsElement = request.Data?.TryGetProperty("texts", out var te) == true ? te : (System.Text.Json.JsonElement?)null;
+                if (textsElement == null || textsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 texts 数组参数"
+                    };
+                }
+
+                var texts = new List<string>();
+                foreach (var item in textsElement.Value.EnumerateArray())
+                {
+                    var str = item.GetString();
+                    if (str != null) texts.Add(str);
+                }
+
+                if (texts.Count == 0)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "texts 数组为空"
+                    };
+                }
+
+                Console.WriteLine($"[Action] ingest_batch: 批量入库 (数量={texts.Count})");
+                await client.SendProgressAsync("ingest_batch", $"开始批量入库，共 {texts.Count} 条");
+
+                try
+                {
+                    var result = await IngestService.Instance.IngestBatchAsync(texts, "direct", client);
+
+                    return new WsResponse
+                    {
+                        Type = result.Success ? "response" : "error",
+                        Message = result.Message,
+                        Data = new
+                        {
+                            success = result.Success,
+                            inserted = result.Inserted,
+                            skipped = result.Skipped,
+                            entries = result.Entries.Select(e => new
+                            {
+                                id = e.Id,
+                                shard = e.Shard,
+                                hash = e.Hash,
+                                vector_dim = e.VectorDimension,
+                                text_length = e.TextLength
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"批量入库失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // ingest_single: 单条文本直接入库（不分块）
+            WsServer.Instance.Router.Register("ingest_single", async (request, client) =>
+            {
+                var text = request.Data?.TryGetProperty("text", out var t) == true
+                    ? t.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 text 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] ingest_single: 单条入库 (长度={text.Length})");
+
+                try
+                {
+                    var result = await IngestService.Instance.IngestSingleAsync(text, client);
+
+                    return new WsResponse
+                    {
+                        Type = result.Success ? "response" : "error",
+                        Message = result.Message,
+                        Data = new
+                        {
+                            success = result.Success,
+                            inserted = result.Inserted,
+                            skipped = result.Skipped,
+                            entries = result.Entries.Select(e => new
+                            {
+                                id = e.Id,
+                                shard = e.Shard,
+                                hash = e.Hash,
+                                vector_dim = e.VectorDimension,
+                                text_length = e.TextLength
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"入库失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // db_status: 获取数据库状态
+            WsServer.Instance.Router.Register("db_status", async (request, client) =>
+            {
+                Console.WriteLine("[Action] db_status: 获取数据库状态");
+
+                var status = IngestService.Instance.GetStatus();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"数据库状态: {status.TotalShards} 个分片, {status.TotalEntries} 条数据",
+                    Data = new
+                    {
+                        rag_path = status.RagPath,
+                        total_shards = status.TotalShards,
+                        total_entries = status.TotalEntries,
+                        disk_usage_bytes = status.DiskUsageBytes,
+                        disk_usage_mb = Math.Round(status.DiskUsageBytes / 1024.0 / 1024.0, 2),
+                        shards = status.Shards.Select(s => new
+                        {
+                            id = s.Id,
+                            entry_count = s.EntryCount,
+                            is_readonly = s.IsReadOnly,
+                            created_at = s.CreatedAt,
+                            updated_at = s.UpdatedAt
+                        })
+                    }
+                };
+            });
+
+            // db_index: 获取主索引详情
+            WsServer.Instance.Router.Register("db_index", async (request, client) =>
+            {
+                Console.WriteLine("[Action] db_index: 获取主索引");
+
+                var master = ShardManager.Instance.GetMasterIndex();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = "主索引获取成功",
+                    Data = new
+                    {
+                        version = master.Version,
+                        created_at = master.CreatedAt,
+                        updated_at = master.UpdatedAt,
+                        total_shards = master.TotalShards,
+                        total_entries = master.TotalEntries,
+                        shards = master.Shards
+                    }
+                };
+            });
+
+            // db_delete: 软删除条目
+            WsServer.Instance.Router.Register("db_delete", async (request, client) =>
+            {
+                var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
+                    ? si.GetString() ?? "" : "";
+                var entryId = request.Data?.TryGetProperty("entry_id", out var ei) == true
+                    ? ei.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(shardId) || string.IsNullOrWhiteSpace(entryId))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 shard_id 或 entry_id 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] db_delete: 软删除 (分片={shardId}, 条目={entryId})");
+
+                bool ok = ShardManager.Instance.SoftDelete(shardId, entryId);
+
+                return new WsResponse
+                {
+                    Type = ok ? "response" : "error",
+                    Message = ok ? "已标记软删除" : "未找到该条目"
+                };
+            });
+
+            // db_rebuild: 重建分片索引
+            WsServer.Instance.Router.Register("db_rebuild", async (request, client) =>
+            {
+                var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
+                    ? si.GetString() ?? "" : "";
+
+                await client.SendProgressAsync("db_rebuild", "正在重建分片索引...");
+
+                if (string.IsNullOrWhiteSpace(shardId))
+                {
+                    Console.WriteLine("[Action] db_rebuild: 重建全部分片索引");
+                    ShardManager.Instance.RebuildAllShards();
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = "全部分片索引重建完成"
+                    };
+                }
+
+                Console.WriteLine($"[Action] db_rebuild: 重建分片索引 (shard={shardId})");
+                var index = ShardManager.Instance.RebuildShardIndex(shardId);
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"分片 {shardId} 索引重建完成: {index.Entries.Count} 条",
+                    Data = new
+                    {
+                        shard_id = shardId,
+                        entry_count = index.Entries.Count,
+                        updated_at = index.UpdatedAt
+                    }
+                };
+            });
+
+            // db_read: 流式读取单条数据（按 UUID）
+            WsServer.Instance.Router.Register("db_read", async (request, client) =>
+            {
+                var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
+                    ? si.GetString() ?? "" : "";
+                var entryId = request.Data?.TryGetProperty("entry_id", out var ei) == true
+                    ? ei.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(shardId) || string.IsNullOrWhiteSpace(entryId))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 shard_id 或 entry_id 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] db_read: 流式读取 (分片={shardId}, 条目={entryId})");
+
+                var vector = ShardManager.Instance.ReadVector(shardId, entryId);
+                var text = ShardManager.Instance.ReadSourceText(shardId, entryId);
+
+                if (vector == null || text == null)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "未找到该条目或已被软删除"
+                    };
+                }
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = "读取成功",
+                    Data = new
+                    {
+                        entry_id = entryId,
+                        shard_id = shardId,
+                        vector_dimension = vector.Length,
+                        vector = vector,
+                        text = text,
+                        text_length = text.Length
+                    }
+                };
+            });
+
+            // vector_benchmark: 向量计算性能基准测试
+            WsServer.Instance.Router.Register("vector_benchmark", async (request, client) =>
+            {
+                Console.WriteLine("[Action] vector_benchmark: 向量性能测试");
+                await client.SendProgressAsync("vector_benchmark", "正在进行向量计算基准测试...");
+
+                int dim = request.Data?.TryGetProperty("dimension", out var d) == true ? d.GetInt32() : 768;
+                int count = request.Data?.TryGetProperty("count", out var c) == true ? c.GetInt32() : 1000;
+                int iterations = request.Data?.TryGetProperty("iterations", out var it) == true ? it.GetInt32() : 100;
+
+                // 生成随机测试数据
+                var rng = new Random(42);
+                var query = new float[dim];
+                for (int i = 0; i < dim; i++) query[i] = (float)rng.NextDouble();
+
+                var candidates = new List<SearchCandidate>();
+                for (int j = 0; j < count; j++)
+                {
+                    var vec = new float[dim];
+                    for (int i = 0; i < dim; i++) vec[i] = (float)rng.NextDouble();
+                    candidates.Add(new SearchCandidate { Id = $"bench_{j}", Vector = vec });
+                }
+
+                // 基准测试
+                double qps = VectorIndex.Benchmark(query, candidates, iterations);
+
+                // Top-K 搜索测试
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var results = VectorIndex.Search(query, candidates, 5, 0);
+                sw.Stop();
+
+                string simdInfo = VectorIndex.SupportsAvx2 ? "AVX2" :
+                                  VectorIndex.SupportsSse ? "SSE" : "Scalar";
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"基准测试完成: SIMD={simdInfo}, QPS={qps:F0}",
+                    Data = new
+                    {
+                        simd_mode = simdInfo,
+                        dimension = dim,
+                        candidate_count = count,
+                        iterations = iterations,
+                        comparisons_per_second = Math.Round(qps, 0),
+                        search_top5_ms = sw.Elapsed.TotalMilliseconds,
+                        top_results = results.Select(r => new
+                        {
+                            id = r.Id,
+                            score = Math.Round(r.Score, 4)
+                        })
+                    }
+                };
+            });
+        }
+
+        /// <summary>
+        /// 注册非结构化文件处理模块的 WebSocket Action
+        /// 
+        /// 提供文件解析、数据审核、文件入库功能
+        /// </summary>
+        private static void RegisterUnstructuredActions()
+        {
+            // file_parse: 仅解析文件，不入库（预览用途）
+            WsServer.Instance.Router.Register("file_parse", async (request, client) =>
+            {
+                var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
+                    ? fp.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(filePath))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 file_path 参数"
+                    };
+                }
+
+                try
+                {
+                    var sections = UnstructuredService.Instance.ParseFile(filePath);
+                    
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"解析完成: {sections.Count} 个段落",
+                        Data = new
+                        {
+                            file_path = filePath,
+                            total_sections = sections.Count,
+                            total_chars = sections.Sum(s => s.Content?.Length ?? 0),
+                            sections = sections.Select(s => new
+                            {
+                                heading = s.Heading,
+                                content = s.Content,
+                                level = s.Level,
+                                content_length = s.Content?.Length ?? 0
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"文件解析失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // file_audit: 解析并审核文件，返回审核报告（不入库）
+            WsServer.Instance.Router.Register("file_audit", async (request, client) =>
+            {
+                var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
+                    ? fp.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(filePath))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 file_path 参数"
+                    };
+                }
+
+                try
+                {
+                    await client.SendProgressAsync("file_audit", $"开始审核文件: {Path.GetFileName(filePath)}");
+                    
+                    var sections = UnstructuredService.Instance.ParseFile(filePath);
+                    var auditResult = UnstructuredService.Instance.AuditSections(sections, client);
+                    var report = auditResult.GenerateReport();
+
+                    Console.WriteLine(report);
+                    await client.SendProgressAsync("file_audit", "审核完成");
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"审核完成: 通过 {auditResult.PassedCount}, 拒绝 {auditResult.RejectedCount}, 警告 {auditResult.WarningCount}",
+                        Data = new
+                        {
+                            file_path = filePath,
+                            total_sections = auditResult.TotalCount,
+                            passed_count = auditResult.PassedCount,
+                            rejected_count = auditResult.RejectedCount,
+                            warning_count = auditResult.WarningCount,
+                            has_severe_issues = auditResult.HasSevereIssues,
+                            report = report,
+                            rejected_details = auditResult.RejectedSections.Select(r => new
+                            {
+                                heading = r.Heading,
+                                content_length = r.ContentLength,
+                                garble_rate = r.GarbleRate,
+                                issues = r.Issues.Select(i => new
+                                {
+                                    type = i.Type,
+                                    severity = i.Severity.ToString(),
+                                    message = i.Message,
+                                    sample = i.Sample
+                                })
+                            }),
+                            warning_details = auditResult.WarningSections.Select(w => new
+                            {
+                                heading = w.Heading,
+                                content_length = w.ContentLength,
+                                garble_rate = w.GarbleRate,
+                                issues = w.Issues.Select(i => new
+                                {
+                                    type = i.Type,
+                                    severity = i.Severity.ToString(),
+                                    message = i.Message
+                                })
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"文件审核失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // file_ingest: 解析文件 → 审核 → 入库（完整流程）
+            WsServer.Instance.Router.Register("file_ingest", async (request, client) =>
+            {
+                var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
+                    ? fp.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(filePath))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 file_path 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] file_ingest: 文件入库 ({filePath})");
+                await client.SendProgressAsync("file_ingest", $"开始处理文件: {Path.GetFileName(filePath)}");
+
+                try
+                {
+                    var result = await UnstructuredService.Instance.IngestFileAsync(filePath, client);
+
+                    return new WsResponse
+                    {
+                        Type = result.Success ? "response" : "error",
+                        Message = result.Message,
+                        Data = new
+                        {
+                            success = result.Success,
+                            file_path = result.FilePath,
+                            file_extension = result.FileExtension,
+                            file_size_bytes = result.FileSizeBytes,
+                            total_sections = result.TotalSections,
+                            total_raw_chars = result.TotalRawChars,
+                            ingest_chunks = result.IngestChunks,
+                            elapsed_ms = result.ElapsedMs,
+                            audit = result.AuditResult != null ? new
+                            {
+                                total = result.AuditResult.TotalCount,
+                                passed = result.AuditResult.PassedCount,
+                                rejected = result.AuditResult.RejectedCount,
+                                warning = result.AuditResult.WarningCount,
+                                has_severe_issues = result.AuditResult.HasSevereIssues,
+                                report = result.AuditResult.GenerateReport()
+                            } : null,
+                            ingest = result.IngestResult != null ? new
+                            {
+                                success = result.IngestResult.Success,
+                                inserted = result.IngestResult.Inserted,
+                                skipped = result.IngestResult.Skipped,
+                                message = result.IngestResult.Message
+                            } : null
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"文件入库失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // file_ingest_batch: 批量文件入库
+            WsServer.Instance.Router.Register("file_ingest_batch", async (request, client) =>
+            {
+                var pathsElement = request.Data?.TryGetProperty("file_paths", out var pe) == true
+                    ? pe : (System.Text.Json.JsonElement?)null;
+
+                if (pathsElement == null || pathsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 file_paths 数组参数"
+                    };
+                }
+
+                var filePaths = new List<string>();
+                foreach (var item in pathsElement.Value.EnumerateArray())
+                {
+                    var str = item.GetString();
+                    if (str != null) filePaths.Add(str);
+                }
+
+                if (filePaths.Count == 0)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "file_paths 数组为空"
+                    };
+                }
+
+                Console.WriteLine($"[Action] file_ingest_batch: 批量文件入库 ({filePaths.Count} 个文件)");
+                await client.SendProgressAsync("file_ingest_batch", $"开始批量处理 {filePaths.Count} 个文件");
+
+                try
+                {
+                    var results = await UnstructuredService.Instance.IngestFilesAsync(filePaths, client);
+
+                    var successCount = results.Count(r => r.Success);
+                    var failedCount = results.Count(r => !r.Success);
+                    var totalInserted = results.Where(r => r.Success).Sum(r => r.IngestResult?.Inserted ?? 0);
+                    var totalSkipped = results.Where(r => r.Success).Sum(r => r.IngestResult?.Skipped ?? 0);
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"批量入库完成: {successCount}/{filePaths.Count} 成功, 插入 {totalInserted} 条, 跳过 {totalSkipped} 条",
+                        Data = new
+                        {
+                            total_files = filePaths.Count,
+                            success_count = successCount,
+                            failed_count = failedCount,
+                            total_inserted = totalInserted,
+                            total_skipped = totalSkipped,
+                            files = results.Select(r => new
+                            {
+                                file_path = r.FilePath,
+                                success = r.Success,
+                                message = r.Message,
+                                sections = r.TotalSections,
+                                chunks = r.IngestChunks,
+                                elapsed_ms = r.ElapsedMs,
+                                audit_passed = r.AuditResult?.PassedCount ?? 0,
+                                audit_rejected = r.AuditResult?.RejectedCount ?? 0,
+                                ingest_inserted = r.IngestResult?.Inserted ?? 0
+                            })
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"批量文件入库失败: {ex.Message}"
+                    };
+                }
+            });
+        }
+
+        /// <summary>
+        /// 注册向量召回检索模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterRecallActions()
+        {
+            // recall: 完整召回流程 (文本 → 向量化 → 向量检索 → 可选重排序 → 返回结果)
+            WsServer.Instance.Router.Register("recall", async (request, client) =>
+            {
+                var query = request.Data?.TryGetProperty("query", out var q) == true
+                    ? q.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 query 参数"
+                    };
+                }
+
+                int topK = request.Data?.TryGetProperty("top_k", out var tk) == true
+                    ? tk.GetInt32() : ConfigManager.Instance.Config.Service.RecallTopK;
+
+                float threshold = request.Data?.TryGetProperty("threshold", out var th) == true
+                    ? (float)th.GetDouble() : (float)ConfigManager.Instance.Config.Service.RecallSimilarityThreshold;
+
+                bool useRerank = request.Data?.TryGetProperty("rerank", out var rr) == true
+                    ? rr.GetBoolean() : true;
+
+                // 缓存控制参数
+                bool useCache = request.Data?.TryGetProperty("use_cache", out var uc) == true
+                    ? uc.GetBoolean() : true;  // 默认使用缓存
+                
+                bool deepSearch = request.Data?.TryGetProperty("deep_search", out var ds) == true
+                    ? ds.GetBoolean() : false;  // 深度查询模式（跳过缓存）
+
+                // 深度查询时强制禁用缓存
+                if (deepSearch)
+                {
+                    useCache = false;
+                }
+
+                Console.WriteLine($"[Action] recall: 召回检索 (query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK}, threshold={threshold}, rerank={useRerank}, cache={useCache}, deep={deepSearch})");
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+
+                try
+                {
+                    // Step 1: 文本向量化
+                    await client.SendProgressAsync("recall", "Step 1/3: 正在生成查询向量...");
+                    var queryVector = await EmbeddingService.Instance.GetEmbeddingAsync(query);
+
+                    // Step 2: 全分片向量检索 + 按需加载文本（多线程加速 + 缓存）
+                    await client.SendProgressAsync("recall", $"Step 2/3: 向量检索中 (topK={topK})...");
+                    var recallResults = ShardManager.Instance.Recall(
+                        queryVector, 
+                        query,  // 传入查询文本用于缓存
+                        topK * 2,  // 多召回一些用于重排序
+                        threshold,
+                        useCache: useCache
+                    );
+
+                    if (recallResults.Count == 0)
+                    {
+                        sw.Stop();
+                        return new WsResponse
+                        {
+                            Type = "response",
+                            Message = "未找到匹配结果",
+                            Data = new
+                            {
+                                query = query,
+                                results = Array.Empty<object>(),
+                                total = 0,
+                                elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                                embedding_dim = queryVector.Length
+                            }
+                        };
+                    }
+
+                    // Step 3: 可选重排序
+                    List<object> finalResults;
+                    if (useRerank && recallResults.Count > 1)
+                    {
+                        await client.SendProgressAsync("recall", $"Step 3/3: 重排序中 ({recallResults.Count} 条候选)...");
+                        var documents = recallResults.Select(r => r.Text).ToList();
+                        
+                        // 诊断：打印送入 Rerank 的各分片文本数量和样本
+                        var rerankInputDist = recallResults.GroupBy(r => r.ShardId)
+                            .Select(g => $"{g.Key}: {g.Count()}条(空文本:{g.Count(x=>string.IsNullOrEmpty(x.Text))})");
+                        Console.WriteLine($"[Rerank] 输入分布: {string.Join(", ", rerankInputDist)}");
+                        foreach (var shardGroup in recallResults.GroupBy(r => r.ShardId))
+                        {
+                            var sample = shardGroup.FirstOrDefault(x => !string.IsNullOrEmpty(x.Text));
+                            if (sample != null)
+                            {
+                                var txt = sample.Text.Length > 60 ? sample.Text.Substring(0, 60) + "..." : sample.Text;
+                                Console.WriteLine($"[Rerank] 分片 {shardGroup.Key} 样本文本: {txt.Replace("\r", "").Replace("\n", " ")}");
+                            }
+                        }
+                        
+                        var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
+
+                        // 诊断：打印 Rerank 结果来源分布
+                        var rerankOutputDist = rerankResults.Take(20)
+                            .GroupBy(rr => recallResults[rr.Index].ShardId)
+                            .Select(g => $"{g.Key}: {g.Count()}条");
+                        Console.WriteLine($"[Rerank] 输出Top20来源: {string.Join(", ", rerankOutputDist)}");
+                        foreach (var rItem in rerankResults.Take(5))
+                        {
+                            var orig = recallResults[rItem.Index];
+                            var txt = orig.Text.Length > 50 ? orig.Text.Substring(0, 50) + "..." : orig.Text;
+                            Console.WriteLine($"[Rerank] Top结果 idx={rItem.Index} score={rItem.Score:F4} shard={orig.ShardId} text={txt.Replace("\r", "").Replace("\n", " ")}");
+                        }
+
+                        // 合并重排序分数
+                        finalResults = rerankResults.Select(rr =>
+                        {
+                            var original = recallResults[rr.Index];
+                            return (object)new
+                            {
+                                id = original.Id,
+                                text = original.Text,
+                                vector_score = Math.Round(original.Score, 4),
+                                rerank_score = Math.Round(rr.Score, 4),
+                                shard_id = original.ShardId,
+                                text_length = original.Text.Length,
+                                // 元数据（支持前端删除操作）
+                                source = original.Source,
+                                category = original.Category,
+                                chunk_index = original.ChunkIndex,
+                                total_chunks = original.TotalChunks,
+                                timestamp = original.Timestamp
+                            };
+                        }).ToList();
+                    }
+                    else
+                    {
+                        // 不重排序，直接截取 topK
+                        finalResults = recallResults.Take(topK).Select(r => (object)new
+                        {
+                            id = r.Id,
+                            text = r.Text,
+                            score = Math.Round(r.Score, 4),
+                            shard_id = r.ShardId,
+                            text_length = r.Text.Length,
+                            // 元数据（支持前端删除操作）
+                            source = r.Source,
+                            category = r.Category,
+                            chunk_index = r.ChunkIndex,
+                            total_chunks = r.TotalChunks,
+                            timestamp = r.Timestamp
+                        }).ToList();
+                    }
+
+                    sw.Stop();
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"召回完成: {finalResults.Count} 条结果, 耗时 {sw.Elapsed.TotalMilliseconds:F0}ms",
+                        Data = new
+                        {
+                            query = query,
+                            results = finalResults,
+                            total = finalResults.Count,
+                            elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                            embedding_dim = queryVector.Length,
+                            reranked = useRerank
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"召回失败: {ex.Message}"
+                    };
+                }
+            });
+
+            // recall_direct: 直接向量检索（调试用，跳过 embedding 和 rerank）
+            WsServer.Instance.Router.Register("recall_direct", async (request, client) =>
+            {
+                var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
+                    ? si.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(shardId))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 shard_id 参数"
+                    };
+                }
+
+                // 从分片中随机取一条向量作为查询（用于调试）
+                var candidates = ShardManager.Instance.GetShardCandidates(shardId);
+                if (candidates.Count == 0)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "该分片无数据"
+                    };
+                }
+
+                // 用第一条向量查询
+                var queryVec = candidates[0].Vector;
+                int topK = request.Data?.TryGetProperty("top_k", out var tk) == true ? tk.GetInt32() : 5;
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var results = VectorIndex.Search(queryVec, candidates, topK, 0);
+                sw.Stop();
+
+                // 加载文本
+                var masterIndex = ShardManager.Instance.GetMasterIndex();
+                var shard = masterIndex.Shards.FirstOrDefault(s => s.Id == shardId);
+                var texts = shard != null
+                    ? ShardManager.Instance.BatchReadSourceText(shard.Id, results.Select(r => r.Id).ToList())
+                    : new Dictionary<string, string>();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"直接检索完成: {results.Count} 条, 耗时 {sw.Elapsed.TotalMilliseconds:F2}ms",
+                    Data = new
+                    {
+                        query_id = candidates[0].Id,
+                        shard_id = shardId,
+                        total_candidates = candidates.Count,
+                        results = results.Select(r => new
+                        {
+                            id = r.Id,
+                            score = Math.Round(r.Score, 4),
+                            text = texts.ContainsKey(r.Id) ? texts[r.Id] : "(无文本)",
+                            text_length = texts.ContainsKey(r.Id) ? texts[r.Id].Length : 0
+                        }),
+                        elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                    }
+                };
+            });
+
+            // recall_stats: 召回模块统计信息
+            WsServer.Instance.Router.Register("recall_stats", async (request, client) =>
+            {
+                Console.WriteLine("[Action] recall_stats: 获取召回统计");
+
+                var masterIndex = ShardManager.Instance.GetMasterIndex();
+                int totalVectors = 0;
+                var shardStats = new List<object>();
+
+                foreach (var shard in masterIndex.Shards)
+                {
+                    var candidates = ShardManager.Instance.GetShardCandidates(shard.Id);
+                    totalVectors += candidates.Count;
+
+                    int vectorDim = candidates.Count > 0 ? candidates[0].Vector.Length : 0;
+                    long vectorBytes = (long)candidates.Count * (4 + vectorDim * 4); // dim(int) + floats
+
+                    shardStats.Add(new
+                    {
+                        shard_id = shard.Id,
+                        vector_count = candidates.Count,
+                        vector_dim = vectorDim,
+                        vector_data_mb = Math.Round(vectorBytes / 1024.0 / 1024.0, 2),
+                        simd_mode = VectorIndex.SupportsAvx2 ? "AVX2" :
+                                    VectorIndex.SupportsSse ? "SSE" : "Scalar"
+                    });
+                }
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"统计: {totalVectors} 个向量, {masterIndex.Shards.Count} 个分片",
+                    Data = new
+                    {
+                        total_vectors = totalVectors,
+                        total_shards = masterIndex.Shards.Count,
+                        simd_support = VectorIndex.SupportsAvx2 ? "AVX2" :
+                                      VectorIndex.SupportsSse ? "SSE" : "Scalar",
+                        recall_config = new
+                        {
+                            top_k = ConfigManager.Instance.Config.Service.RecallTopK,
+                            threshold = ConfigManager.Instance.Config.Service.RecallSimilarityThreshold,
+                            temperature = ConfigManager.Instance.Config.Service.RecallTemperature
+                        },
+                        shards = shardStats
+                    }
+                };
+            });
+        }
+
+        /// <summary>
+        /// 注册线程管理器模块的 WebSocket Action
+        /// </summary>
+        private static void RegisterThreadPoolActions()
+        {
+            // thread_status: 获取线程管理器状态
+            WsServer.Instance.Router.Register("thread_status", async (request, client) =>
+            {
+                Console.WriteLine("[Action] thread_status: 获取线程管理器状态");
+
+                var status = ThreadPoolManager.Instance.GetStatus();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"线程池状态: 写={status.ActiveWriteCount}/{status.MaxWriteConcurrency}, 读={status.ActiveReadCount}/{status.MaxReadConcurrency}",
+                    Data = new
+                    {
+                        max_write_concurrency = status.MaxWriteConcurrency,
+                        max_read_concurrency = status.MaxReadConcurrency,
+                        active_write_count = status.ActiveWriteCount,
+                        active_read_count = status.ActiveReadCount,
+                        pending_tasks = status.PendingTasks,
+                        running_tasks = status.RunningTasks,
+                        completed_tasks = status.CompletedTasks,
+                        failed_tasks = status.FailedTasks,
+                        cancelled_tasks = status.CancelledTasks,
+                        cpu_cores = status.CpuCores,
+                        total_memory_mb = status.TotalMemoryMB,
+                        available_memory_mb = status.AvailableMemoryMB,
+                        uptime_seconds = status.UptimeSeconds,
+                        is_write_locked = status.IsWriteLocked,
+                        read_lock_count = status.ReadLockCount
+                    }
+                };
+            });
+
+            // thread_tasks: 获取所有任务状态
+            WsServer.Instance.Router.Register("thread_tasks", async (request, client) =>
+            {
+                Console.WriteLine("[Action] thread_tasks: 获取任务列表");
+
+                var tasks = ThreadPoolManager.Instance.GetTaskStatuses();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"共 {tasks.Count} 个任务",
+                    Data = new
+                    {
+                        total = tasks.Count,
+                        tasks = tasks
+                    }
+                };
+            });
+
+            // thread_cancel: 取消指定任务
+            WsServer.Instance.Router.Register("thread_cancel", async (request, client) =>
+            {
+                var taskId = request.Data?.TryGetProperty("task_id", out var ti) == true
+                    ? ti.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(taskId))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 task_id 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] thread_cancel: 取消任务 (id={taskId})");
+
+                bool ok = ThreadPoolManager.Instance.CancelTask(taskId);
+
+                return new WsResponse
+                {
+                    Type = ok ? "response" : "error",
+                    Message = ok ? "任务取消请求已发送" : "未找到该任务"
+                };
+            });
+
+            // thread_adjust: 动态调整写并发数
+            WsServer.Instance.Router.Register("thread_adjust", async (request, client) =>
+            {
+                var newMax = request.Data?.TryGetProperty("max_write_concurrency", out var mc) == true
+                    ? mc.GetInt32() : 0;
+
+                if (newMax < 1 || newMax > 32)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "max_write_concurrency 必须在 1-32 之间"
+                    };
+                }
+
+                Console.WriteLine($"[Action] thread_adjust: 调整写并发数为 {newMax}");
+
+                ThreadPoolManager.Instance.AdjustWriteConcurrency(newMax);
+
+                var status = ThreadPoolManager.Instance.GetStatus();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"写并发已调整为 {newMax}",
+                    Data = new
+                    {
+                        max_write_concurrency = status.MaxWriteConcurrency,
+                        max_read_concurrency = status.MaxReadConcurrency
+                    }
+                };
+            });
+        }
+
+        private static void RegisterBackupActions()
+        {
+            // backup_now: 立即执行备份
+            WsServer.Instance.Router.Register("backup_now", async (request, client) =>
+            {
+                var forceFull = request.Data?.TryGetProperty("force_full", out var ff) == true
+                    ? ff.GetBoolean() : false;
+
+                Console.WriteLine($"[Action] backup_now: 执行备份 (forceFull={forceFull})");
+                await client.SendProgressAsync("backup_now", "正在执行备份...");
+
+                var result = await AlistBackupManager.Instance.BackupAsync(forceFull);
+
+                return new WsResponse
+                {
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        total_shards = result.TotalShards,
+                        changed_shards = result.ChangedShards,
+                        zip_hash = result.ZipHash,
+                        zip_size = result.ZipSize,
+                        remote_path = result.RemotePath
+                    }
+                };
+            });
+
+            // backup_list: 列出所有备份
+            WsServer.Instance.Router.Register("backup_list", async (request, client) =>
+            {
+                Console.WriteLine("[Action] backup_list: 列出备份");
+                await client.SendProgressAsync("backup_list", "正在获取备份列表...");
+
+                var backups = await AlistBackupManager.Instance.ListBackupsAsync();
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"共 {backups.Count} 个备份",
+                    Data = new
+                    {
+                        total = backups.Count,
+                        backups = backups.Select(b => new
+                        {
+                            file_name = b.FileName,
+                            remote_path = b.RemotePath,
+                            size = b.Size,
+                            modified_time = b.ModifiedTime,
+                            date = b.Date
+                        }).ToList()
+                    }
+                };
+            });
+
+            // backup_restore: 恢复到指定备份
+            WsServer.Instance.Router.Register("backup_restore", async (request, client) =>
+            {
+                var remotePath = request.Data?.TryGetProperty("remote_path", out var rp) == true
+                    ? rp.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(remotePath))
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少 remote_path 参数"
+                    };
+                }
+
+                Console.WriteLine($"[Action] backup_restore: 恢复备份 ({remotePath})");
+                await client.SendProgressAsync("backup_restore", "正在恢复备份，这可能需要几分钟...");
+
+                var result = await AlistBackupManager.Instance.RestoreAsync(remotePath);
+
+                return new WsResponse
+                {
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        restored_hash = result.RestoredHash
+                    }
+                };
+            });
+
+            // backup_cleanup: 清理旧备份
+            WsServer.Instance.Router.Register("backup_cleanup", async (request, client) =>
+            {
+                var keepCount = request.Data?.TryGetProperty("keep_count", out var kc) == true
+                    ? kc.GetInt32() : 10;
+
+                Console.WriteLine($"[Action] backup_cleanup: 清理旧备份 (保留 {keepCount} 个)");
+                await client.SendProgressAsync("backup_cleanup", "正在清理旧备份...");
+
+                var deletedCount = await AlistBackupManager.Instance.CleanupOldBackupsAsync(keepCount);
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"已删除 {deletedCount} 个旧备份",
+                    Data = new
+                    {
+                        deleted_count = deletedCount,
+                        keep_count = keepCount
+                    }
+                };
+            });
+
+            // backup_status: 获取备份状态
+            WsServer.Instance.Router.Register("backup_status", async (request, client) =>
+            {
+                Console.WriteLine("[Action] backup_status: 获取备份状态");
+
+                var config = ConfigManager.Instance.Config.Service;
+                var ragRoot = ShardManager.Instance.GetRagRootPath();
+                var statePath = Path.Combine(ragRoot, ".backup_state.json");
+
+                BackupState? state = null;
+                if (File.Exists(statePath))
+                {
+                    try
+                    {
+                        var json = File.ReadAllText(statePath);
+                        state = System.Text.Json.JsonSerializer.Deserialize<BackupState>(json);
+                    }
+                    catch { }
+                }
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = "备份状态已获取",
+                    Data = new
+                    {
+                        alist_api_url = config.AlistApiUrl,
+                        alist_backup_storage_name = config.AlistBackupStorageName,
+                        alist_backup_remote_path = config.AlistBackupRemotePath,
+                        alist_backup_interval_hours = config.AlistBackupIntervalHours,
+                        last_backup_time = state?.LastBackupTime,
+                        last_zip_hash = state?.LastZipHash ?? "",
+                        tracked_shards = state?.Shards.Count ?? 0,
+                        config_loaded = !string.IsNullOrEmpty(config.AlistApiUrl)
+                    }
+                };
+            });
+        }
+
+        private static System.Threading.Timer? _backupTimer;
+
+
+        /// <summary>
+        /// 停止自动备份调度器
+        /// </summary>
+        private static void StopBackupScheduler()
+        {
+            if (_backupTimer != null)
+            {
+                _backupTimer.Dispose();
+                _backupTimer = null;
+                Console.WriteLine("[BackupScheduler] 自动备份已停止");
+            }
+        }
+
+        /// <summary>
+        /// 重启自动备份调度器（配置更新时调用）
+        /// </summary>
+        public static void RestartBackupScheduler()
+        {
+            StopBackupScheduler();
+            StartBackupScheduler();
+        }
+
+        /// <summary>
+        /// 启动自动备份调度器
+        /// 仅在配置了 Alist API URL 时启用
+        /// </summary>
+        private static void StartBackupScheduler()
+        {
+            var config = ConfigManager.Instance.Config.Service;
+            
+            // 检查是否配置了 Alist
+            if (string.IsNullOrWhiteSpace(config.AlistApiUrl) || 
+                config.AlistApiUrl == "http://127.0.0.1:5244/api")
+            {
+                Console.WriteLine("[BackupScheduler] 未配置 Alist API 地址，自动备份已禁用");
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(config.AlistToken))
+            {
+                Console.WriteLine("[BackupScheduler] 未配置 Alist Token，自动备份已禁用");
+                return;
+            }
+
+            var intervalHours = config.AlistBackupIntervalHours;
+            if (intervalHours < 1)
+            {
+                Console.WriteLine("[BackupScheduler] 备份周期无效，自动备份已禁用");
+                return;
+            }
+
+            var intervalMs = intervalHours * 60 * 60 * 1000; // 转换为毫秒
+            
+            Console.WriteLine($"[BackupScheduler] 自动备份已启用，周期: {intervalHours} 小时");
+            Console.WriteLine($"[BackupScheduler] 存储名: {config.AlistBackupStorageName}");
+            Console.WriteLine($"[BackupScheduler] 远程路径: {config.AlistBackupRemotePath}");
+
+            // 创建定时器，首次延迟 30 秒后执行（等待系统稳定）
+            _backupTimer = new System.Threading.Timer(
+                async _ => await ExecuteScheduledBackup(),
+                null,
+                30000, // 首次延迟 30 秒
+                intervalMs // 之后每隔 intervalHours 小时执行
+            );
+        }
+
+        /// <summary>
+        /// 执行定时备份任务
+        /// </summary>
+        private static async Task ExecuteScheduledBackup()
+        {
+            try
+            {
+                Console.WriteLine($"[BackupScheduler] 开始执行定时备份 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})");
+                
+                var result = await RagSystem.Backup.AlistBackupManager.Instance.BackupAsync(forceFull: false);
+                
+                if (result.Success)
+                {
+                    Console.WriteLine($"[BackupScheduler] ✅ 定时备份成功: {result.Message}");
+                    
+                    // 备份成功后自动清理旧备份（保留最近 10 个）
+                    var deleted = await RagSystem.Backup.AlistBackupManager.Instance.CleanupOldBackupsAsync(10);
+                    if (deleted > 0)
+                    {
+                        Console.WriteLine($"[BackupScheduler] 已自动清理 {deleted} 个旧备份");
+                    }
+                }
+                else
+                {
+                    Console.WriteLine($"[BackupScheduler] ❌ 定时备份失败: {result.Message}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[BackupScheduler] 定时备份异常: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 计算字符串的 SHA256 哈希值（用于密码重置）
+        /// </summary>
+        private static string Sha256Hash(string input)
+        {
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            byte[] bytes = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+            return Convert.ToHexString(bytes).ToLower();
+        }
+
+    }
+}

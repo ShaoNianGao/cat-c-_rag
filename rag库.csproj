@@ -1,0 +1,30 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- 唯一框架声明，不要 TargetFrameworkVersion -->
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>rag库</RootNamespace>
+    <AssemblyName>rag库</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 单文件发布配置 -->
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <!-- 这里放你所有 NuGet 包，示例 -->
+  <ItemGroup>
+     <!-- FaissNet 已移除，改用纯 C# 向量索引 -->
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 静态文件：复制到输出目录 -->
+    <Content Include="index.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="webui.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+</Project>

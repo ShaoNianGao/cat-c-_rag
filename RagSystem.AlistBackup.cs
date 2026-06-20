@@ -1,0 +1,666 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading.Tasks;
+using RagSystem.Config;
+using RagSystem.Shard;
+using RagSystem.Cache;
+
+namespace RagSystem.Backup
+{
+    /// <summary>
+    /// Alist 网盘增量备份管理器
+    /// 功能：
+    /// 1. 增量备份：仅备份自上次备份后修改过的分片
+    /// 2. ZIP 打包 + SHA256 校验
+    /// 3. 上传到 Alist 网盘（按日期组织目录）
+    /// 4. 支持恢复到指定时间点
+    /// 5. 自动清理旧备份（保留最近 N 个）
+    /// </summary>
+    public class AlistBackupManager
+    {
+        private static readonly Lazy<AlistBackupManager> _instance = new(() => new AlistBackupManager());
+        public static AlistBackupManager Instance => _instance.Value;
+
+        private readonly string _backupStatePath;
+        private readonly HttpClient _httpClient;
+
+        private AlistBackupManager()
+        {
+            var ragRoot = ShardManager.Instance.GetRagRootPath();
+            _backupStatePath = Path.Combine(ragRoot, ".backup_state.json");
+
+            _httpClient = new HttpClient
+            {
+                Timeout = TimeSpan.FromMinutes(30) // 大文件上传需要较长超时
+            };
+        }
+
+        /// <summary>
+        /// 执行增量备份
+        /// </summary>
+        public async Task<BackupResult> BackupAsync(bool forceFull = false)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var result = new BackupResult();
+
+            try
+            {
+                var config = ConfigManager.Instance.Config.Service;
+                var ragRoot = ShardManager.Instance.GetRagRootPath();
+
+                Console.WriteLine($"[AlistBackup] 开始备份，存储名: {config.AlistBackupStorageName}");
+
+                // 1. 加载上次备份状态
+                var lastState = LoadBackupState();
+                var currentState = ScanCurrentState(ragRoot);
+
+                // 2. 检测变更的分片
+                var changedShards = DetectChanges(lastState, currentState, forceFull);
+                result.TotalShards = currentState.Shards.Count;
+                result.ChangedShards = changedShards.Count;
+
+                if (changedShards.Count == 0 && !forceFull)
+                {
+                    Console.WriteLine("[AlistBackup] 没有检测到变更，跳过备份");
+                    result.Message = "没有检测到变更";
+                    return result;
+                }
+
+                // 3. 创建 ZIP 包（仅包含变更的分片）
+                var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                var zipFileName = $"backup_{timestamp}.zip";
+                var tempZipPath = Path.Combine(Path.GetTempPath(), zipFileName);
+
+                Console.WriteLine($"[AlistBackup] 创建 ZIP 包: {zipFileName}，包含 {changedShards.Count} 个分片");
+
+                using (var zipStream = new FileStream(tempZipPath, FileMode.Create))
+                using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
+                {
+                    // 添加变更的分片文件
+                    foreach (var shardId in changedShards)
+                    {
+                        var shardPath = Path.Combine(ragRoot, shardId);
+                        if (!Directory.Exists(shardPath)) continue;
+
+                        var files = Directory.GetFiles(shardPath);
+                        foreach (var file in files)
+                        {
+                            var entryName = $"{shardId}/{Path.GetFileName(file)}";
+                            archive.CreateEntryFromFile(file, entryName);
+                        }
+                    }
+
+                    // 添加主索引文件（每次都备份）
+                    var indexPath = Path.Combine(ragRoot, "index.json");
+                    if (File.Exists(indexPath))
+                    {
+                        archive.CreateEntryFromFile(indexPath, "index.json");
+                    }
+                }
+
+                // 4. 计算 ZIP 的 SHA256
+                var zipHash = ComputeFileHash(tempZipPath);
+                var zipSize = new FileInfo(tempZipPath).Length;
+
+                Console.WriteLine($"[AlistBackup] ZIP 包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
+
+                // 5. 上传到 Alist
+                var remotePath = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}/{DateTime.Now:yyyy-MM-dd}/{zipFileName}";
+                
+                // 5.1 确保远程目录存在（递归创建）
+                var parentDir = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}/{DateTime.Now:yyyy-MM-dd}";
+                await EnsureDirectoryExists(parentDir);
+                
+                var uploadSuccess = await UploadToAlist(tempZipPath, remotePath, zipHash);
+
+                if (!uploadSuccess)
+                {
+                    result.Success = false;
+                    result.Message = "上传失败";
+                    File.Delete(tempZipPath);
+                    return result;
+                }
+
+                // 6. 更新备份状态
+                currentState.LastBackupTime = DateTime.Now;
+                currentState.LastZipHash = zipHash;
+                SaveBackupState(currentState);
+
+                // 7. 清理临时文件
+                File.Delete(tempZipPath);
+
+                sw.Stop();
+                result.Success = true;
+                result.Message = $"备份成功，{changedShards.Count} 个分片，耗时 {sw.Elapsed.TotalSeconds:F1}s";
+                result.ZipHash = zipHash;
+                result.ZipSize = zipSize;
+                result.RemotePath = remotePath;
+
+                Console.WriteLine($"[AlistBackup] {result.Message}");
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.Message = $"备份失败: {ex.Message}";
+                Console.WriteLine($"[AlistBackup] {result.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 列出所有可用的备份
+        /// </summary>
+        public async Task<List<BackupInfo>> ListBackupsAsync()
+        {
+            var backups = new List<BackupInfo>();
+            var config = ConfigManager.Instance.Config.Service;
+
+            try
+            {
+                var remoteBase = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}";
+                var response = await AlistApiCall("fs/list", new { path = remoteBase });
+
+                if (response.TryGetProperty("data", out var data) && 
+                    data.ValueKind != JsonValueKind.Null &&
+                    data.TryGetProperty("content", out var content) &&
+                    content.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in content.EnumerateArray())
+                    {
+                        var name = item.GetProperty("name").GetString();
+                        if (name != null && item.GetProperty("is_dir").GetBoolean())
+                        {
+                            // 这是一个日期目录（如 2024-01-15）
+                            var datePath = $"{remoteBase}/{name}";
+                            var dateResponse = await AlistApiCall("fs/list", new { path = datePath });
+
+                            if (dateResponse.TryGetProperty("data", out var dateData) &&
+                                dateData.ValueKind != JsonValueKind.Null &&
+                                dateData.TryGetProperty("content", out var dateContent) &&
+                                dateContent.ValueKind == JsonValueKind.Array)
+                            {
+                                foreach (var zipItem in dateContent.EnumerateArray())
+                                {
+                                    var zipName = zipItem.GetProperty("name").GetString();
+                                    if (zipName != null && zipName.EndsWith(".zip"))
+                                    {
+                                        backups.Add(new BackupInfo
+                                        {
+                                            FileName = zipName,
+                                            RemotePath = $"{datePath}/{zipName}",
+                                            Size = zipItem.GetProperty("size").GetInt64(),
+                                            ModifiedTime = zipItem.GetProperty("modified").GetString() ?? "",
+                                            Date = name
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 按时间倒序排列
+                backups = backups.OrderByDescending(b => b.ModifiedTime).ToList();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 列出备份失败: {ex.Message}");
+            }
+
+            return backups;
+        }
+
+        /// <summary>
+        /// 恢复到指定备份
+        /// </summary>
+        public async Task<RestoreResult> RestoreAsync(string remotePath)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var result = new RestoreResult();
+
+            try
+            {
+                var ragRoot = ShardManager.Instance.GetRagRootPath();
+                var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
+
+                Console.WriteLine($"[AlistBackup] 开始恢复: {remotePath}");
+
+                // 1. 下载 ZIP 文件
+                var downloadSuccess = await DownloadFromAlist(remotePath, tempZipPath);
+                if (!downloadSuccess)
+                {
+                    result.Success = false;
+                    result.Message = "下载失败";
+                    return result;
+                }
+
+                // 2. 验证 ZIP 完整性
+                var zipHash = ComputeFileHash(tempZipPath);
+                Console.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
+
+                // 3. 清空当前缓存
+                VectorMemoryCache.Clear();
+                Console.WriteLine("[AlistBackup] 已清空内存缓存");
+
+                // 4. 备份当前状态（以防恢复失败）
+                var backupDir = ragRoot + "_backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                if (Directory.Exists(ragRoot))
+                {
+                    Directory.Move(ragRoot, backupDir);
+                    Console.WriteLine($"[AlistBackup] 已备份当前数据到: {backupDir}");
+                }
+
+                // 5. 解压 ZIP 到 rag 目录
+                Directory.CreateDirectory(ragRoot);
+                ZipFile.ExtractToDirectory(tempZipPath, ragRoot);
+                Console.WriteLine($"[AlistBackup] 已解压到: {ragRoot}");
+
+                // 6. 重新初始化分片管理器
+                ShardManager.Instance.Initialize();
+                Console.WriteLine("[AlistBackup] 已重新初始化分片管理器");
+
+                // 7. 清理临时文件和备份
+                File.Delete(tempZipPath);
+                if (Directory.Exists(backupDir))
+                {
+                    Directory.Delete(backupDir, true);
+                    Console.WriteLine("[AlistBackup] 已清理临时备份");
+                }
+
+                sw.Stop();
+                result.Success = true;
+                result.Message = $"恢复成功，耗时 {sw.Elapsed.TotalSeconds:F1}s";
+                result.RestoredHash = zipHash;
+
+                Console.WriteLine($"[AlistBackup] {result.Message}");
+            }
+            catch (Exception ex)
+            {
+                result.Success = false;
+                result.Message = $"恢复失败: {ex.Message}";
+                Console.WriteLine($"[AlistBackup] {result.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 清理旧备份（保留最近 N 个）
+        /// </summary>
+        public async Task<int> CleanupOldBackupsAsync(int keepCount = 10)
+        {
+            var deletedCount = 0;
+            var config = ConfigManager.Instance.Config.Service;
+
+            try
+            {
+                var backups = await ListBackupsAsync();
+                if (backups.Count <= keepCount)
+                {
+                    Console.WriteLine($"[AlistBackup] 备份数量 ({backups.Count}) 未超过保留数 ({keepCount})，无需清理");
+                    return 0;
+                }
+
+                var toDelete = backups.Skip(keepCount).ToList();
+                Console.WriteLine($"[AlistBackup] 将删除 {toDelete.Count} 个旧备份");
+
+                foreach (var backup in toDelete)
+                {
+                    var success = await DeleteFromAlist(backup.RemotePath);
+                    if (success) deletedCount++;
+                }
+
+                Console.WriteLine($"[AlistBackup] 已删除 {deletedCount} 个旧备份");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 清理旧备份失败: {ex.Message}");
+            }
+
+            return deletedCount;
+        }
+
+        #region Private Methods
+
+        /// <summary>
+        /// 确保远程目录存在（递归创建）
+        /// </summary>
+        private async Task EnsureDirectoryExists(string remotePath)
+        {
+            try
+            {
+                var parts = remotePath.Trim('/').Split('/');
+                var currentPath = "";
+                
+                foreach (var part in parts)
+                {
+                    currentPath += "/" + part;
+                    
+                    // 尝试列出目录，如果成功则目录已存在
+                    var checkResponse = await AlistApiCall("fs/list", new { path = currentPath });
+                    if (checkResponse.TryGetProperty("data", out var data) && data.ValueKind != JsonValueKind.Null)
+                    {
+                        continue; // 目录已存在
+                    }
+                    
+                    // 目录不存在，创建它
+                    Console.WriteLine($"[AlistBackup] 创建目录: {currentPath}");
+                    await AlistApiCall("fs/mkdir", new { path = currentPath });
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 创建目录失败: {ex.Message}");
+            }
+        }
+
+        private BackupState LoadBackupState()
+        {
+            try
+            {
+                if (File.Exists(_backupStatePath))
+                {
+                    var json = File.ReadAllText(_backupStatePath);
+                    return JsonSerializer.Deserialize<BackupState>(json) ?? new BackupState();
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 加载备份状态失败: {ex.Message}");
+            }
+            return new BackupState();
+        }
+
+        private void SaveBackupState(BackupState state)
+        {
+            try
+            {
+                var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(_backupStatePath, json);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 保存备份状态失败: {ex.Message}");
+            }
+        }
+
+        private BackupState ScanCurrentState(string ragRoot)
+        {
+            var state = new BackupState();
+
+            if (!Directory.Exists(ragRoot)) return state;
+
+            var shardDirs = Directory.GetDirectories(ragRoot, "shard_*");
+            foreach (var shardDir in shardDirs)
+            {
+                var shardId = Path.GetFileName(shardDir);
+                var indexPath = Path.Combine(shardDir, "offset.index");
+
+                if (File.Exists(indexPath))
+                {
+                    var lastModified = File.GetLastWriteTimeUtc(indexPath);
+                    state.Shards[shardId] = new ShardState
+                    {
+                        LastModified = lastModified,
+                        IndexHash = ComputeFileHash(indexPath)
+                    };
+                }
+            }
+
+            return state;
+        }
+
+        private List<string> DetectChanges(BackupState lastState, BackupState currentState, bool forceFull)
+        {
+            if (forceFull)
+            {
+                return currentState.Shards.Keys.ToList();
+            }
+
+            var changed = new List<string>();
+
+            foreach (var kvp in currentState.Shards)
+            {
+                var shardId = kvp.Key;
+                var currentShard = kvp.Value;
+
+                if (!lastState.Shards.TryGetValue(shardId, out var lastShard))
+                {
+                    // 新增的分片
+                    changed.Add(shardId);
+                }
+                else if (currentShard.IndexHash != lastShard.IndexHash ||
+                         currentShard.LastModified > lastShard.LastModified)
+                {
+                    // 修改过的分片
+                    changed.Add(shardId);
+                }
+            }
+
+            return changed;
+        }
+
+        private string ComputeFileHash(string filePath)
+        {
+            using var sha256 = SHA256.Create();
+            using var stream = File.OpenRead(filePath);
+            var hashBytes = sha256.ComputeHash(stream);
+            return Convert.ToHexString(hashBytes);
+        }
+
+        private async Task<JsonElement> AlistApiCall(string endpoint, object? payload = null)
+        {
+            var config = ConfigManager.Instance.Config.Service;
+            var url = $"{config.AlistApiUrl.TrimEnd('/')}/{endpoint}";
+
+            var request = new HttpRequestMessage(HttpMethod.Post, url);
+            request.Headers.Add("Authorization", config.AlistToken);
+
+            if (payload != null)
+            {
+                var json = JsonSerializer.Serialize(payload);
+                request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+            }
+
+            var response = await _httpClient.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+
+            var responseJson = await response.Content.ReadAsStringAsync();
+            return JsonSerializer.Deserialize<JsonElement>(responseJson);
+        }
+
+        private async Task<bool> UploadToAlist(string localPath, string remotePath, string fileHash)
+        {
+            try
+            {
+                var config = ConfigManager.Instance.Config.Service;
+                var url = $"{config.AlistApiUrl.TrimEnd('/')}/fs/put";
+
+                using var fileStream = File.OpenRead(localPath);
+                var fileSize = fileStream.Length;
+
+                var request = new HttpRequestMessage(HttpMethod.Put, url);
+                request.Headers.Add("Authorization", config.AlistToken);
+                // File-Path 必须 URL 编码，不能用 Base64！
+                request.Headers.Add("File-Path", Uri.EscapeDataString(remotePath));
+                request.Headers.Add("As-Task", "true");
+
+                var streamContent = new StreamContent(fileStream);
+                streamContent.Headers.ContentLength = fileSize;
+                streamContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+                request.Content = streamContent;
+
+                var response = await _httpClient.SendAsync(request);
+                var responseJson = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    Console.WriteLine($"[AlistBackup] 上传失败: {response.StatusCode} - {responseJson}");
+                    return false;
+                }
+
+                // 解析 Alist 响应 JSON，检查业务状态码
+                try
+                {
+                    var respObj = JsonSerializer.Deserialize<JsonElement>(responseJson);
+                    if (respObj.TryGetProperty("code", out var codeEl) && codeEl.GetInt32() != 200)
+                    {
+                        var msg = respObj.TryGetProperty("message", out var msgEl) ? msgEl.GetString() : "未知错误";
+                        Console.WriteLine($"[AlistBackup] 上传业务失败: code={codeEl.GetInt32()}, message={msg}");
+                        return false;
+                    }
+                }
+                catch
+                {
+                    // JSON 解析失败时忽略，以 HTTP 状态码为准
+                }
+
+                Console.WriteLine($"[AlistBackup] 上传成功: {remotePath}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 上传异常: {ex.Message}");
+                return false;
+            }
+        }
+
+        private async Task<bool> DownloadFromAlist(string remotePath, string localPath)
+        {
+            try
+            {
+                var config = ConfigManager.Instance.Config.Service;
+
+                // 先获取下载链接
+                var url = $"{config.AlistApiUrl.TrimEnd('/')}/fs/get";
+                var request = new HttpRequestMessage(HttpMethod.Post, url);
+                request.Headers.Add("Authorization", config.AlistToken);
+                var payload = JsonSerializer.Serialize(new { path = remotePath });
+                request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+                var response = await _httpClient.SendAsync(request);
+                var responseJson = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    Console.WriteLine($"[AlistBackup] 获取下载链接失败: {responseJson}");
+                    return false;
+                }
+
+                var jsonElement = JsonSerializer.Deserialize<JsonElement>(responseJson);
+                if (!jsonElement.TryGetProperty("data", out var data) ||
+                    !data.TryGetProperty("raw_url", out var rawUrlElement))
+                {
+                    Console.WriteLine("[AlistBackup] 响应中未找到 raw_url");
+                    return false;
+                }
+
+                var downloadUrl = rawUrlElement.GetString();
+                if (string.IsNullOrEmpty(downloadUrl))
+                {
+                    Console.WriteLine("[AlistBackup] 下载链接为空");
+                    return false;
+                }
+
+                // 下载文件
+                using var downloadStream = await _httpClient.GetStreamAsync(downloadUrl);
+                using var fileStream = File.Create(localPath);
+                await downloadStream.CopyToAsync(fileStream);
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 下载异常: {ex.Message}");
+                return false;
+            }
+        }
+
+        private async Task<bool> DeleteFromAlist(string remotePath)
+        {
+            try
+            {
+                var config = ConfigManager.Instance.Config.Service;
+                var url = $"{config.AlistApiUrl.TrimEnd('/')}/fs/remove";
+
+                var request = new HttpRequestMessage(HttpMethod.Post, url);
+                request.Headers.Add("Authorization", config.AlistToken);
+                var payload = JsonSerializer.Serialize(new { dir = false, names = new[] { Path.GetFileName(remotePath) }, path = Path.GetDirectoryName(remotePath)?.Replace("\\", "/") });
+                request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+                var response = await _httpClient.SendAsync(request);
+                return response.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[AlistBackup] 删除异常: {ex.Message}");
+                return false;
+            }
+        }
+
+        #endregion
+    }
+
+    #region Data Models
+
+    public class BackupState
+    {
+        [JsonPropertyName("last_backup_time")]
+        public DateTime? LastBackupTime { get; set; }
+
+        [JsonPropertyName("last_zip_hash")]
+        public string LastZipHash { get; set; } = "";
+
+        [JsonPropertyName("shards")]
+        public Dictionary<string, ShardState> Shards { get; set; } = new();
+    }
+
+    public class ShardState
+    {
+        [JsonPropertyName("last_modified")]
+        public DateTime LastModified { get; set; }
+
+        [JsonPropertyName("index_hash")]
+        public string IndexHash { get; set; } = "";
+    }
+
+    public class BackupResult
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = "";
+        public int TotalShards { get; set; }
+        public int ChangedShards { get; set; }
+        public string ZipHash { get; set; } = "";
+        public long ZipSize { get; set; }
+        public string RemotePath { get; set; } = "";
+    }
+
+    public class RestoreResult
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = "";
+        public string RestoredHash { get; set; } = "";
+    }
+
+    public class BackupInfo
+    {
+        public string FileName { get; set; } = "";
+        public string RemotePath { get; set; } = "";
+        public long Size { get; set; }
+        public string ModifiedTime { get; set; } = "";
+        public string Date { get; set; } = "";
+    }
+
+    #endregion
+}
