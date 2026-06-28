@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -12,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using RagSystem.Config;
 using RagSystem.Cache;
+using RagSystem.FTS;
 
 namespace RagSystem.Shard
 {
@@ -38,20 +40,38 @@ namespace RagSystem.Shard
     /// </summary>
     public class ShardManager
     {
-        private static readonly Lazy<ShardManager> _instance =
-            new Lazy<ShardManager>(() => new ShardManager());
-        public static ShardManager Instance => _instance.Value;
+        private static readonly Lazy<ShardManager> _defaultInstance =
+            new Lazy<ShardManager>(() => new ShardManager(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag")));
+        public static ShardManager Instance => _defaultInstance.Value;
 
         private readonly string _ragRoot;
         private readonly string _indexPath;
+        private readonly string _cacheDir;
         private readonly object _lock = new();
+        
+        /// <summary>
+        /// 分片级别的写入锁字典（解决并发写入同一分片的文件锁定问题）
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, object> _shardWriteLocks = new();
+
+        /// <summary>
+        /// 分片写入队列（批量合并写入，减少文件打开/关闭次数）
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, ShardWriteQueue> _shardWriteQueues = new();
 
         private MasterIndex? _masterIndex;
+        private FullTextSearch? _ftsIndex;
+        private Cache.QueryCacheManager? _queryCache;
 
-        private ShardManager()
+        /// <summary>
+        /// 创建分片管理器实例
+        /// </summary>
+        /// <param name="ragRoot">知识库根目录</param>
+        public ShardManager(string ragRoot)
         {
-            _ragRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag");
+            _ragRoot = ragRoot;
             _indexPath = Path.Combine(_ragRoot, "index.json");
+            _cacheDir = Path.Combine(_ragRoot, "cache");
         }
 
         #region 初始化
@@ -64,7 +84,7 @@ namespace RagSystem.Shard
             if (!Directory.Exists(_ragRoot))
             {
                 Directory.CreateDirectory(_ragRoot);
-                Console.WriteLine($"[ShardManager] 创建 rag 目录: {_ragRoot}");
+                CuteLog.WriteLine($"[ShardManager] 创建 rag 目录: {_ragRoot}");
             }
 
             if (File.Exists(_indexPath))
@@ -73,14 +93,14 @@ namespace RagSystem.Shard
                 {
                     string json = File.ReadAllText(_indexPath);
                     _masterIndex = JsonSerializer.Deserialize<MasterIndex>(json);
-                    Console.WriteLine($"[ShardManager] 加载主索引: {_masterIndex?.Shards.Count ?? 0} 个分片");
+                    CuteLog.WriteLine($"[ShardManager] 加载主索引: {_masterIndex?.Shards.Count ?? 0} 个分片");
                     
                     // 扫描并恢复孤立分片（存在于磁盘但不在 index.json 中）
                     ScanAndRecoverOrphanShards();
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[ShardManager] 主索引损坏: {ex.Message}，将重建");
+                    CuteLog.WriteLine($"[ShardManager] 主索引损坏: {ex.Message}，将重建");
                     _masterIndex = null;
                 }
             }
@@ -101,6 +121,14 @@ namespace RagSystem.Shard
                 SaveMasterIndex();
                 Console.WriteLine("[ShardManager] 创建新主索引 index.json");
             }
+
+            // 初始化 FTS 全文索引
+            var ftsBasePath = Path.Combine(_ragRoot, "fts_index");
+            _ftsIndex = new FullTextSearch(ftsBasePath);
+            RebuildFTSIndexIfNeeded();
+
+            // 初始化查询缓存
+            _queryCache = new Cache.QueryCacheManager(_cacheDir);
 
             return _masterIndex;
         }
@@ -129,7 +157,7 @@ namespace RagSystem.Shard
                 
                 if (!File.Exists(dataBinPath) || !File.Exists(offsetIndexPath))
                 {
-                    Console.WriteLine($"[ShardManager] 跳过分片 {shardId}: 缺少 data.bin 或 offset.index");
+                    CuteLog.WriteLine($"[ShardManager] 跳过分片 {shardId}: 缺少 data.bin 或 offset.index");
                     continue;
                 }
 
@@ -155,11 +183,11 @@ namespace RagSystem.Shard
                     _masterIndex.TotalEntries += entryCount;
                     recoveredCount++;
 
-                    Console.WriteLine($"[ShardManager] 恢复孤立分片: {shardId} ({entryCount} 条记录, readonly=true)");
+                    CuteLog.WriteLine($"[ShardManager] 恢复孤立分片: {shardId} ({entryCount} 条记录, readonly=true)");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[ShardManager] 恢复分片 {shardId} 失败: {ex.Message}");
+                    CuteLog.WriteLine($"[ShardManager] 恢复分片 {shardId} 失败: {ex.Message}");
                 }
             }
 
@@ -168,7 +196,7 @@ namespace RagSystem.Shard
                 _masterIndex.TotalShards = _masterIndex.Shards.Count;
                 _masterIndex.UpdatedAt = Now();
                 SaveMasterIndex();
-                Console.WriteLine($"[ShardManager] 共恢复 {recoveredCount} 个孤立分片，主索引已更新");
+                CuteLog.WriteLine($"[ShardManager] 共恢复 {recoveredCount} 个孤立分片，主索引已更新");
             }
         }
 
@@ -198,7 +226,7 @@ namespace RagSystem.Shard
                 if (active != null)
                 {
                     active.IsReadOnly = true;
-                    Console.WriteLine($"[ShardManager] 分片 {active.Id} 已满 ({active.EntryCount}/{threshold})，标记只读");
+                    CuteLog.WriteLine($"[ShardManager] 分片 {active.Id} 已满 ({active.EntryCount}/{threshold})，标记只读");
                 }
 
                 var newShard = CreateNewShard();
@@ -216,11 +244,17 @@ namespace RagSystem.Shard
 
             Directory.CreateDirectory(shardPath);
 
-            // 创建空的二进制文件
+            // 创建空的二进制文件（使用共享读写+删除，避免后续并发冲突）
             string dataBin = Path.Combine(shardPath, "data.bin");
             string data2Bin = Path.Combine(shardPath, "data2.bin");
-            if (!File.Exists(dataBin)) File.WriteAllBytes(dataBin, Array.Empty<byte>());
-            if (!File.Exists(data2Bin)) File.WriteAllBytes(data2Bin, Array.Empty<byte>());
+            if (!File.Exists(dataBin))
+            {
+                using var _ = new FileStream(dataBin, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            }
+            if (!File.Exists(data2Bin))
+            {
+                using var _ = new FileStream(data2Bin, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            }
 
             // 创建空的偏移索引
             var offsetIndex = new OffsetIndex { ShardId = shardId, CreatedAt = Now(), UpdatedAt = Now() };
@@ -239,7 +273,7 @@ namespace RagSystem.Shard
             _masterIndex!.Shards.Add(info);
             _masterIndex.TotalShards = _masterIndex.Shards.Count;
 
-            Console.WriteLine($"[ShardManager] 创建新分片: {shardId}");
+            CuteLog.WriteLine($"[ShardManager] 创建新分片: {shardId}");
             return info;
         }
 
@@ -252,7 +286,7 @@ namespace RagSystem.Shard
         /// 二进制追加写入 data.bin + data2.bin，记录偏移到 offset.index
         /// </summary>
         public string AddEntry(string shardId, float[] vector, string text,
-            string? category = null, string? source = null,
+            string? category = null, string? source = null, List<string>? tags = null,
             int chunkIndex = 0, int totalChunks = 0)
         {
             lock (_lock)
@@ -266,10 +300,10 @@ namespace RagSystem.Shard
                 string dataBinPath = Path.Combine(shardPath, "data.bin");
                 long dataOffset;
                 int dataLength;
-                using (var fs = new FileStream(dataBinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var fs = new FileStream(dataBinPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var bw = new BinaryWriter(fs, Encoding.UTF8, false))
                 {
-                    dataOffset = fs.Position;
+                    dataOffset = fs.Position;       // FileMode.Append 会自动定位到末尾
                     bw.Write(vector.Length);       // int32: 维度
                     foreach (float f in vector)
                         bw.Write(f);                // float[dim]: 向量值
@@ -281,7 +315,7 @@ namespace RagSystem.Shard
                 long data2Offset;
                 int data2Length;
                 byte[] textBytes = Encoding.UTF8.GetBytes(text);
-                using (var fs = new FileStream(data2BinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var fs = new FileStream(data2BinPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var bw = new BinaryWriter(fs, Encoding.UTF8, false))
                 {
                     data2Offset = fs.Position;
@@ -305,6 +339,7 @@ namespace RagSystem.Shard
                     {
                         Source = source ?? "",
                         Category = category ?? "",
+                        Tags = tags ?? new List<string>(),
                         ChunkIndex = chunkIndex,
                         TotalChunks = totalChunks
                     }
@@ -318,6 +353,9 @@ namespace RagSystem.Shard
                 // 5. 使向量内存缓存失效（分片数据已变更）
                 VectorMemoryCache.Invalidate(shardId);
 
+                // 6. 更新 FTS 全文索引
+                _ftsIndex?.IndexDocument(entryId, text);
+
                 return entryId;
             }
         }
@@ -326,7 +364,7 @@ namespace RagSystem.Shard
         /// 批量添加数据（单次锁，高效写入）
         /// </summary>
         public List<string> AddEntries(string shardId, List<(float[] vector, string text)> items,
-            string? source = null)
+            string? source = null, List<string>? tags = null)
         {
             lock (_lock)
             {
@@ -337,9 +375,9 @@ namespace RagSystem.Shard
                 var entryIds = new List<string>();
 
                 // 用单次 FileStream 打开批量追加
-                using (var dataFs = new FileStream(dataBinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var dataFs = new FileStream(dataBinPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var dataBw = new BinaryWriter(dataFs, Encoding.UTF8, false))
-                using (var srcFs = new FileStream(data2BinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var srcFs = new FileStream(data2BinPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var srcBw = new BinaryWriter(srcFs, Encoding.UTF8, false))
                 {
                     foreach (var (vector, text) in items)
@@ -372,7 +410,7 @@ namespace RagSystem.Shard
                             Hash = textHash,
                             Timestamp = timestamp,
                             IsDeleted = false,
-                            Metadata = new EntryMetadata { Source = source ?? "" }
+                            Metadata = new EntryMetadata { Source = source ?? "", Tags = tags ?? new List<string>() }
                         };
 
                         entryIds.Add(entryId);
@@ -386,36 +424,84 @@ namespace RagSystem.Shard
                 // 使向量内存缓存失效（分片数据已变更）
                 VectorMemoryCache.Invalidate(shardId);
 
+                // 更新 FTS 全文索引（批量）
+                if (_ftsIndex != null && entryIds.Count > 0)
+                {
+                    var ftsDocs = new Dictionary<string, string>();
+                    for (int i = 0; i < entryIds.Count; i++)
+                    {
+                        ftsDocs[entryIds[i]] = items[i].text;
+                    }
+                    _ftsIndex.IndexDocuments(ftsDocs);
+                }
+
                 return entryIds;
             }
         }
 
         /// <summary>
+        /// 批量添加数据（队列 + 批量合并模式）
+        /// 多个并发请求会被合并成一次写入，大幅减少文件锁定概率
+        /// </summary>
+        public async Task<List<string>> AddEntriesBatchedAsync(string shardId, 
+            List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> items)
+        {
+            var queue = _shardWriteQueues.GetOrAdd(shardId, _ => new ShardWriteQueue(this, shardId));
+            return await queue.EnqueueAsync(items);
+        }
+
+        /// <summary>
         /// 带重试的批量添加数据（支持完整元数据）
         /// 用于大数据量入库场景：先缓存到内存，再批量写入磁盘
+        /// 支持分片级别的并发写入，使用 lock 避免文件锁定
+        /// </summary>
+        public async Task<List<string>> AddEntriesExAsync(string shardId, 
+            List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> items,
+            int maxRetries = 10)
+        {
+            // 使用队列批量合并模式（推荐）
+            return await AddEntriesBatchedAsync(shardId, items);
+        }
+        
+        /// <summary>
+        /// 同步版本的批量添加数据（保留向后兼容，但建议使用异步版本）
         /// </summary>
         public List<string> AddEntriesEx(string shardId, 
-            List<(float[] vector, string text, string? category, string? source, int chunkIndex, int totalChunks)> items,
-            int maxRetries = 3)
+            List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> items,
+            int maxRetries = 10)
         {
-            for (int attempt = 0; attempt <= maxRetries; attempt++)
+            // 获取或创建该分片的写入锁对象
+            var shardLockObj = _shardWriteLocks.GetOrAdd(shardId, _ => new object());
+
+            Exception? lastException = null;
+
+            // 整个重试循环都在 lock 内
+            lock (shardLockObj)
             {
-                try
+                for (int attempt = 0; attempt <= maxRetries; attempt++)
                 {
-                    return AddEntriesExCore(shardId, items);
-                }
-                catch (IOException ex) when (attempt < maxRetries && IsFileLockError(ex))
-                {
-                    int delay = (int)Math.Pow(2, attempt) * 50; // 50ms, 100ms, 200ms
-                    Console.WriteLine($"[ShardManager] ⚠️ 文件锁定，{delay}ms 后重试 ({attempt + 1}/{maxRetries}): {ex.Message}");
-                    Thread.Sleep(delay);
+                    try
+                    {
+                        return AddEntriesExCore(shardId, items);
+                    }
+                    catch (IOException ex) when (attempt < maxRetries && IsFileLockError(ex))
+                    {
+                        lastException = ex;
+                        // 指数退避 + 随机抖动
+                        int baseDelay = (int)Math.Pow(2, Math.Min(attempt, 6)) * 50;
+                        int jitter = Random.Shared.Next(0, 50);
+                        int delayMs = baseDelay + jitter;
+                        CuteLog.WriteLine($"[ShardManager] ⚠️ 文件锁定，{delayMs}ms 后重试 ({attempt + 1}/{maxRetries}): {ex.Message}");
+                        Thread.Sleep(delayMs);
+                    }
                 }
             }
-            throw new IOException($"写入分片 {shardId} 失败，已重试 {maxRetries} 次");
+            
+            throw new IOException($"写入分片 {shardId} 失败，已重试 {maxRetries} 次，上次错误: {lastException?.Message}");
         }
 
         private List<string> AddEntriesExCore(string shardId,
-            List<(float[] vector, string text, string? category, string? source, int chunkIndex, int totalChunks)> items)
+            List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> items)
         {
             lock (_lock)
             {
@@ -425,13 +511,17 @@ namespace RagSystem.Shard
                 var offsetIndex = LoadOffsetIndexFromPath(shardPath);
                 var entryIds = new List<string>();
 
-                // 单次 FileStream 打开批量追加
-                using (var dataFs = new FileStream(dataBinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                // 注意：Windows 上 FileMode.Append + FileShare.ReadWrite 可能不兼容，
+                // 因此使用 OpenOrCreate + SeekToEnd 手动定位到末尾
+                using (var dataFs = new FileStream(dataBinPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var dataBw = new BinaryWriter(dataFs, Encoding.UTF8, false))
-                using (var srcFs = new FileStream(data2BinPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var srcFs = new FileStream(data2BinPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
                 using (var srcBw = new BinaryWriter(srcFs, Encoding.UTF8, false))
                 {
-                    foreach (var (vector, text, category, source, chunkIndex, totalChunks) in items)
+                    dataFs.Seek(0, SeekOrigin.End);
+                    srcFs.Seek(0, SeekOrigin.End);
+
+                    foreach (var (vector, text, category, source, tags, chunkIndex, totalChunks) in items)
                     {
                         string entryId = Guid.NewGuid().ToString("N");
                         string textHash = ComputeHash(text);
@@ -465,6 +555,7 @@ namespace RagSystem.Shard
                             {
                                 Source = source ?? "",
                                 Category = category ?? "",
+                                Tags = tags ?? new List<string>(),
                                 ChunkIndex = chunkIndex,
                                 TotalChunks = totalChunks
                             }
@@ -472,16 +563,33 @@ namespace RagSystem.Shard
 
                         entryIds.Add(entryId);
                     }
+                    
+                    // 显式刷新缓冲区，确保数据写入磁盘
+                    dataBw.Flush();
+                    srcBw.Flush();
+                    dataFs.Flush(true);
+                    srcFs.Flush(true);
                 }
 
                 offsetIndex.UpdatedAt = Now();
                 SaveOffsetIndex(shardPath, offsetIndex);
                 UpdateShardCount(shardId, offsetIndex);
 
-                Console.WriteLine($"[ShardManager] 批量写入 {items.Count} 条到分片 {shardId}");
+                CuteLog.WriteLine($"[ShardManager] 批量写入 {items.Count} 条到分片 {shardId}");
                 
                 // 使向量内存缓存失效（分片数据已变更）
                 VectorMemoryCache.Invalidate(shardId);
+
+                // 更新 FTS 全文索引（批量）
+                if (_ftsIndex != null && entryIds.Count > 0)
+                {
+                    var ftsDocs = new Dictionary<string, string>();
+                    for (int i = 0; i < entryIds.Count; i++)
+                    {
+                        ftsDocs[entryIds[i]] = items[i].text;
+                    }
+                    _ftsIndex.IndexDocuments(ftsDocs);
+                }
                 
                 return entryIds;
             }
@@ -504,7 +612,7 @@ namespace RagSystem.Shard
         /// 带重试的单条写入（兼容旧接口）
         /// </summary>
         public string AddEntryWithRetry(string shardId, float[] vector, string text,
-            string? category = null, string? source = null,
+            string? category = null, string? source = null, List<string>? tags = null,
             int chunkIndex = 0, int totalChunks = 0,
             int maxRetries = 3)
         {
@@ -512,12 +620,12 @@ namespace RagSystem.Shard
             {
                 try
                 {
-                    return AddEntry(shardId, vector, text, category, source, chunkIndex, totalChunks);
+                    return AddEntry(shardId, vector, text, category, source, tags, chunkIndex, totalChunks);
                 }
                 catch (IOException ex) when (attempt < maxRetries && IsFileLockError(ex))
                 {
                     int delay = (int)Math.Pow(2, attempt) * 50;
-                    Console.WriteLine($"[ShardManager] ⚠️ 文件锁定，{delay}ms 后重试 ({attempt + 1}/{maxRetries})");
+                    CuteLog.WriteLine($"[ShardManager] ⚠️ 文件锁定，{delay}ms 后重试 ({attempt + 1}/{maxRetries})");
                     Thread.Sleep(delay);
                 }
             }
@@ -541,7 +649,7 @@ namespace RagSystem.Shard
                 return null;
 
             string dataBinPath = Path.Combine(shardPath, "data.bin");
-            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             fs.Seek(entry.DataOffset, SeekOrigin.Begin);
             using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
@@ -565,7 +673,7 @@ namespace RagSystem.Shard
                 return null;
 
             string data2BinPath = Path.Combine(shardPath, "data2.bin");
-            using var fs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             fs.Seek(entry.Data2Offset, SeekOrigin.Begin);
             using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
@@ -588,7 +696,7 @@ namespace RagSystem.Shard
             if (!File.Exists(data2BinPath))
                 return result;
 
-            using var fs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
             foreach (var entryId in entryIds)
@@ -602,6 +710,67 @@ namespace RagSystem.Shard
                 int len = br.ReadInt32();
                 byte[] bytes = br.ReadBytes(len);
                 result[entryId] = Encoding.UTF8.GetString(bytes);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 批量读取向量（单次打开 data.bin，按偏移 Seek 读取指定条目）
+        /// 用于 FTS 混合检索：先 FTS 选出候选，再按需加载向量计算相似度
+        /// 避免全量加载向量，大幅减少 IO
+        /// </summary>
+        public List<SearchCandidate> BatchReadVectors(string shardId, IEnumerable<string> entryIds)
+        {
+            var result = new List<SearchCandidate>();
+            string shardPath = Path.Combine(_ragRoot, shardId);
+            var offsetIndex = LoadOffsetIndexFromPath(shardPath);
+            string dataBinPath = Path.Combine(shardPath, "data.bin");
+
+            if (!File.Exists(dataBinPath))
+                return result;
+
+            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+            int headerSize = 4;
+            byte[] headerBuf = new byte[headerSize];
+            byte[]? vecBuf = null;
+
+            foreach (var entryId in entryIds)
+            {
+                if (!offsetIndex.Entries.TryGetValue(entryId, out var entry))
+                    continue;
+                if (entry.IsDeleted)
+                    continue;
+
+                fs.Seek(entry.DataOffset, SeekOrigin.Begin);
+
+                int read = fs.Read(headerBuf, 0, headerSize);
+                if (read < headerSize) continue;
+                int dim = BitConverter.ToInt32(headerBuf, 0);
+
+                int vectorByteSize = dim * 4;
+                if (vecBuf == null || vecBuf.Length < vectorByteSize)
+                    vecBuf = new byte[vectorByteSize];
+
+                int totalRead = 0;
+                while (totalRead < vectorByteSize)
+                {
+                    int n = fs.Read(vecBuf, totalRead, vectorByteSize - totalRead);
+                    if (n == 0) break;
+                    totalRead += n;
+                }
+
+                if (totalRead < vectorByteSize) continue;
+
+                float[] vector = new float[dim];
+                Buffer.BlockCopy(vecBuf, 0, vector, 0, vectorByteSize);
+
+                result.Add(new SearchCandidate
+                {
+                    Id = entryId,
+                    Vector = vector
+                });
             }
 
             return result;
@@ -626,11 +795,11 @@ namespace RagSystem.Shard
         /// <returns>按相似度降序排列的结果列表（含文本）</returns>
         public List<SearchResult> Recall(float[] queryVector, int topK = 5, float threshold = 0.0f)
         {
-            return Recall(queryVector, null, topK, threshold, useCache: true);
+            return Recall(queryVector, null, topK, threshold, useCache: true, tags: null);
         }
 
         /// <summary>
-        /// 向量召回（带缓存 + 多线程加速）
+        /// 向量召回（带缓存 + 多线程加速 + 标签筛选）
         /// </summary>
         /// <param name="queryVector">查询向量</param>
         /// <param name="queryText">查询文本（用于缓存，可为 null）</param>
@@ -638,6 +807,7 @@ namespace RagSystem.Shard
         /// <param name="threshold">最低相似度阈值</param>
         /// <param name="useCache">是否使用缓存（默认 true，深度查询时设为 false）</param>
         /// <param name="cacheThreshold">缓存命中阈值（默认 0.85，相似查询直接返回缓存）</param>
+        /// <param name="tags">标签筛选：只返回包含任意一个指定标签的条目（null 不过滤）</param>
         /// <returns>按相似度降序排列的结果列表（含文本）</returns>
         public List<SearchResult> Recall(
             float[] queryVector,
@@ -645,20 +815,39 @@ namespace RagSystem.Shard
             int topK = 5,
             float threshold = 0.0f,
             bool useCache = true,
-            float cacheThreshold = 0.85f)
+            float cacheThreshold = 0.85f,
+            List<string>? tags = null)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
 
-            // ── 阶段1: 查询缓存（如果启用）──
-            if (useCache && queryText != null)
+            bool isShortQuery = !string.IsNullOrWhiteSpace(queryText) && queryText!.Length <= ConfigManager.GetEnvInt("RAG_FTS_SHORT_QUERY_LEN", 8);
+            bool useFTS = _ftsIndex != null && !string.IsNullOrWhiteSpace(queryText);
+
+            // ── 阶段0: 短查询优先 FTS 查缓存（快速路径）──
+            if (useCache && useFTS && isShortQuery && _queryCache != null)
             {
-                var cacheHits = Cache.QueryCacheManager.Instance.QueryCache(queryVector, topK, cacheThreshold);
+                var ftsCacheHits = _queryCache.QueryCacheFTS(queryText!, topK);
+                if (ftsCacheHits.Count > 0)
+                {
+                    sw.Stop();
+                    CuteLog.WriteLine($"[Recall] FTS 缓存命中(短查询): {ftsCacheHits.Count} 条, 耗时 {sw.ElapsedMilliseconds}ms");
+                    return ftsCacheHits[0].CacheEntry.Results.Select(cr => new SearchResult
+                    {
+                        Id = cr.Id,
+                        Score = cr.Score,
+                        Text = cr.Text
+                    }).ToList();
+                }
+            }
+
+            // ── 阶段1: 查询缓存（向量相似度）──
+            if (useCache && queryText != null && _queryCache != null)
+            {
+                var cacheHits = _queryCache.QueryCache(queryVector, topK, cacheThreshold);
                 if (cacheHits.Count > 0)
                 {
                     sw.Stop();
-                    Console.WriteLine($"[Recall] 缓存命中: {cacheHits.Count} 条, 耗时 {sw.ElapsedMilliseconds}ms, 相似度 {cacheHits[0].Score:F3}");
-
-                    // 将缓存结果转换为 SearchResult
+                    CuteLog.WriteLine($"[Recall] 缓存命中: {cacheHits.Count} 条, 耗时 {sw.ElapsedMilliseconds}ms, 相似度 {cacheHits[0].Score:F3}");
                     return cacheHits[0].Results.Select(cr => new SearchResult
                     {
                         Id = cr.Id,
@@ -668,35 +857,125 @@ namespace RagSystem.Shard
                 }
             }
 
-            // ── 阶段2: 全量向量检索（多线程加速）──
+            // ── 阶段2: 混合检索（FTS 筛选 → 按需加载向量 → 相似度计算）──
             var masterIndex = GetMasterIndex();
-            var allCandidates = new List<SearchCandidate>();
+            List<SearchCandidate> allCandidates;
+            bool usedFtsFilter = false;
 
-            // 1. 遍历所有分片（包括只读历史分片），收集向量
-            var shardStats = new List<(string id, int count, bool isReadonly)>();
-            foreach (var shard in masterIndex.Shards)
+            if (useFTS && _ftsIndex != null)
             {
-                var sw_shard = System.Diagnostics.Stopwatch.StartNew();
-                var candidates = GetShardCandidates(shard.Id);
-                sw_shard.Stop();
-                
-                shardStats.Add((shard.Id, candidates.Count, shard.IsReadOnly));
-                allCandidates.AddRange(candidates);
-                
-                Console.WriteLine($"[Recall] 分片 {shard.Id}: {candidates.Count} 条向量, 加载耗时 {sw_shard.ElapsedMilliseconds}ms (readonly={shard.IsReadOnly})");
+                int ftsTopK = isShortQuery ? Math.Max(topK * 20, 100) : Math.Max(topK * 10, 50);
+                var ftsResults = _ftsIndex!.Search(queryText!, ftsTopK, 0.0);
+
+                if (ftsResults.Count > 0)
+                {
+                    usedFtsFilter = true;
+                    CuteLog.WriteLine($"[Recall] FTS 召回候选: {ftsResults.Count} 条 (短查询={isShortQuery})");
+
+                    var ftsDocIds = ftsResults.Select(r => r.DocId).ToHashSet();
+
+                    var ftsIdsByShard = new Dictionary<string, List<string>>();
+                    foreach (var shard in masterIndex.Shards)
+                    {
+                        var offsetIndex = LoadOffsetIndexFromPath(Path.Combine(_ragRoot, shard.Id));
+                        var shardIds = new List<string>();
+                        foreach (var docId in ftsDocIds)
+                        {
+                            if (offsetIndex.Entries.ContainsKey(docId))
+                                shardIds.Add(docId);
+                        }
+                        if (shardIds.Count > 0)
+                            ftsIdsByShard[shard.Id] = shardIds;
+                    }
+
+                    allCandidates = new List<SearchCandidate>();
+                    var shardStats = new List<(string id, int count)>();
+                    foreach (var (shardId, ids) in ftsIdsByShard)
+                    {
+                        var sw_shard = System.Diagnostics.Stopwatch.StartNew();
+                        var candidates = BatchReadVectors(shardId, ids);
+                        sw_shard.Stop();
+                        shardStats.Add((shardId, candidates.Count));
+                        allCandidates.AddRange(candidates);
+                        CuteLog.WriteLine($"[Recall] 分片 {shardId}: FTS 选中 {ids.Count} 条, 实际加载向量 {candidates.Count} 条, 耗时 {sw_shard.ElapsedMilliseconds}ms");
+                    }
+
+                    CuteLog.WriteLine($"[Recall] 总计: {ftsIdsByShard.Count} 个分片, {allCandidates.Count} 条候选向量 (FTS 过滤后)");
+                }
+                else
+                {
+                    allCandidates = new List<SearchCandidate>();
+                    CuteLog.WriteLine($"[Recall] FTS 无候选，降级全量检索");
+                }
+            }
+            else
+            {
+                allCandidates = new List<SearchCandidate>();
             }
 
-            Console.WriteLine($"[Recall] 总计: {masterIndex.Shards.Count} 个分片, {allCandidates.Count} 条候选向量");
+            if (allCandidates.Count == 0 && usedFtsFilter)
+            {
+                CuteLog.WriteLine($"[Recall] FTS 过滤后无候选，降级为全量向量检索");
+                allCandidates = new List<SearchCandidate>();
+                foreach (var shard in masterIndex.Shards)
+                {
+                    allCandidates.AddRange(GetShardCandidates(shard.Id));
+                }
+                usedFtsFilter = false;
+                CuteLog.WriteLine($"[Recall] 降级后候选数: {allCandidates.Count}");
+            }
+            else if (allCandidates.Count == 0 && !usedFtsFilter)
+            {
+                allCandidates = new List<SearchCandidate>();
+                foreach (var shard in masterIndex.Shards)
+                {
+                    allCandidates.AddRange(GetShardCandidates(shard.Id));
+                }
+                CuteLog.WriteLine($"[Recall] 全量加载: {masterIndex.Shards.Count} 个分片, {allCandidates.Count} 条候选向量");
+            }
 
             if (allCandidates.Count == 0)
                 return new List<SearchResult>();
 
-            // 2. 向量搜索 Top-K（多线程加速，仅返回 Id + Score）
+            // 标签筛选：只保留包含任意指定标签的条目
+            if (tags != null && tags.Count > 0)
+            {
+                var tagSet = new HashSet<string>(tags.Where(t => !string.IsNullOrWhiteSpace(t)));
+                if (tagSet.Count > 0)
+                {
+                    var candidateIds = new HashSet<string>(allCandidates.Select(c => c.Id));
+                    var filtered = new List<SearchCandidate>();
+
+                    foreach (var shard in masterIndex.Shards)
+                    {
+                        var offsetIndex = LoadOffsetIndexFromPath(Path.Combine(_ragRoot, shard.Id));
+                        foreach (var candidate in allCandidates)
+                        {
+                            if (offsetIndex.Entries.TryGetValue(candidate.Id, out var entry))
+                            {
+                                var entryTags = entry.Metadata?.Tags;
+                                if (entryTags != null && entryTags.Any(t => tagSet.Contains(t)))
+                                {
+                                    filtered.Add(candidate);
+                                }
+                            }
+                        }
+                    }
+
+                    CuteLog.WriteLine($"[Recall] 标签筛选: {allCandidates.Count} → {filtered.Count} 条 (标签: {string.Join(",", tags)})");
+                    allCandidates = filtered;
+                }
+            }
+
+            if (allCandidates.Count == 0)
+                return new List<SearchResult>();
+
+            // 向量搜索 Top-K
             var sw_search = System.Diagnostics.Stopwatch.StartNew();
             var results = VectorIndex.Search(queryVector, allCandidates, topK, threshold, useParallel: true);
             sw_search.Stop();
-            
-            Console.WriteLine($"[Recall] 向量搜索: 命中 {results.Count} 条, 搜索耗时 {sw_search.ElapsedMilliseconds}ms (并行={allCandidates.Count >= ConfigManager.GetEnvInt("RAG_SEARCH_PARALLEL_THRESHOLD", 50)})");
+
+            CuteLog.WriteLine($"[Recall] 向量搜索: 命中 {results.Count} 条, 搜索耗时 {sw_search.ElapsedMilliseconds}ms (并行={allCandidates.Count >= ConfigManager.GetEnvInt("RAG_SEARCH_PARALLEL_THRESHOLD", 50)})");
 
             if (results.Count == 0)
                 return results;
@@ -723,7 +1002,7 @@ namespace RagSystem.Shard
             foreach (var (shardId, ids) in idsByShard)
             {
                 var texts = BatchReadSourceText(shardId, ids);
-                Console.WriteLine($"[Recall] 文本加载: 分片 {shardId}, 请求 {ids.Count} 条, 实际加载 {texts.Count} 条");
+                CuteLog.WriteLine($"[Recall] 文本加载: 分片 {shardId}, 请求 {ids.Count} 条, 实际加载 {texts.Count} 条");
                 foreach (var kv in texts)
                     textMap[kv.Key] = kv.Value;
             }
@@ -731,7 +1010,7 @@ namespace RagSystem.Shard
             // 4. 填充文本、分片ID 和元数据
             // 构建 entryId → shardId 反向映射
             var entryToShard = new Dictionary<string, string>();
-            var entryMetadata = new Dictionary<string, (string source, string category, int chunkIndex, int totalChunks, string timestamp)>();
+            var entryMetadata = new Dictionary<string, (string source, string category, List<string> tags, int chunkIndex, int totalChunks, string timestamp)>();
             
             foreach (var (shardId, ids) in idsByShard)
             {
@@ -744,7 +1023,7 @@ namespace RagSystem.Shard
                     if (offsetIndex.Entries.TryGetValue(id, out var offsetEntry))
                     {
                         var meta = offsetEntry.Metadata ?? new EntryMetadata();
-                        entryMetadata[id] = (meta.Source, meta.Category, meta.ChunkIndex, meta.TotalChunks, offsetEntry.Timestamp);
+                        entryMetadata[id] = (meta.Source, meta.Category, meta.Tags ?? new List<string>(), meta.ChunkIndex, meta.TotalChunks, offsetEntry.Timestamp);
                     }
                 }
             }
@@ -759,6 +1038,7 @@ namespace RagSystem.Shard
                 {
                     r.Source = meta.source;
                     r.Category = meta.category;
+                    r.Tags = meta.tags;
                     r.ChunkIndex = meta.chunkIndex;
                     r.TotalChunks = meta.totalChunks;
                     r.Timestamp = meta.timestamp;
@@ -766,21 +1046,21 @@ namespace RagSystem.Shard
             }
 
             sw.Stop();
-            Console.WriteLine($"[Recall] 全量检索完成: {results.Count} 条结果, 总耗时 {sw.ElapsedMilliseconds}ms");
+            CuteLog.WriteLine($"[Recall] 全量检索完成: {results.Count} 条结果, 总耗时 {sw.ElapsedMilliseconds}ms");
             
             // 打印结果分布
             var resultShardDist = results.GroupBy(r => r.ShardId).Select(g => $"{g.Key}: {g.Count()}条");
-            Console.WriteLine($"[Recall] 结果分布: {string.Join(", ", resultShardDist)}");
+            CuteLog.WriteLine($"[Recall] 结果分布: {string.Join(", ", resultShardDist)}");
 
             // 诊断日志：打印各分片来源分布和样本
             var emptyTextCount = results.Count(r => string.IsNullOrEmpty(r.Text));
             if (emptyTextCount > 0)
-                Console.WriteLine($"[Recall] ⚠️ 空文本结果数: {emptyTextCount}");
+                CuteLog.WriteLine($"[Recall] ⚠️ 空文本结果数: {emptyTextCount}");
             
             // 按来源统计
             var sourceDist = results.GroupBy(r => string.IsNullOrEmpty(r.Source) ? "(无来源)" : r.Source)
                 .Select(g => $"{g.Key}: {g.Count()}条");
-            Console.WriteLine($"[Recall] 来源分布: {string.Join(", ", sourceDist)}");
+            CuteLog.WriteLine($"[Recall] 来源分布: {string.Join(", ", sourceDist)}");
             
             // 打印前3条旧分片结果的文本预览
             foreach (var shard in masterIndex.Shards)
@@ -788,7 +1068,7 @@ namespace RagSystem.Shard
                 var shardResults = results.Where(r => r.ShardId == shard.Id).Take(3).ToList();
                 if (shardResults.Count > 0)
                 {
-                    Console.WriteLine($"[Recall] 分片 {shard.Id} 前{shardResults.Count}条文本预览:");
+                    CuteLog.WriteLine($"[Recall] 分片 {shard.Id} 前{shardResults.Count}条文本预览:");
                     foreach (var sr in shardResults)
                     {
                         var preview = sr.Text.Length > 80 ? sr.Text.Substring(0, 80) + "..." : sr.Text;
@@ -799,17 +1079,17 @@ namespace RagSystem.Shard
             }
 
             // ── 阶段3: 写入缓存（如果启用）──
-            if (useCache && queryText != null && results.Count > 0)
+            if (useCache && queryText != null && results.Count > 0 && _queryCache != null)
             {
                 Task.Run(() =>
                 {
                     try
                     {
-                        Cache.QueryCacheManager.Instance.CacheQueryResult(queryText, queryVector, results);
+                        _queryCache.CacheQueryResult(queryText, queryVector, results);
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"[Recall] 缓存写入失败: {ex.Message}");
+                        CuteLog.WriteLine($"[Recall] 缓存写入失败: {ex.Message}");
                     }
                 });
             }
@@ -865,8 +1145,202 @@ namespace RagSystem.Shard
                 offsetIndex.UpdatedAt = Now();
                 SaveOffsetIndex(shardPath, offsetIndex);
                 UpdateShardCount(shardId, offsetIndex);
+
+                // 同步删除 FTS 索引
+                _ftsIndex?.RemoveDocument(entryId);
+
                 return true;
             }
+        }
+
+        #endregion
+
+        #region FTS 全文索引
+
+        /// <summary>
+        /// 检查 FTS 索引是否需要重建（数据量不一致时重建）
+        /// </summary>
+        private void RebuildFTSIndexIfNeeded()
+        {
+            if (_ftsIndex == null || _masterIndex == null)
+                return;
+
+            var stats = _ftsIndex.GetStats();
+            int totalEntries = _masterIndex.TotalEntries;
+
+            if (stats.DocCount == totalEntries && totalEntries > 0)
+            {
+                CuteLog.WriteLine($"[FTS] 索引有效: {stats.DocCount} 篇文档, {stats.TermCount} 个词条");
+                return;
+            }
+
+            CuteLog.WriteLine($"[FTS] 索引需要重建: FTS={stats.DocCount} 条, 实际={totalEntries} 条");
+            RebuildFTSIndex();
+        }
+
+        /// <summary>
+        /// 从所有分片重建 FTS 索引（并行加速 + 进度条）
+        /// </summary>
+        public void RebuildFTSIndex()
+        {
+            if (_ftsIndex == null || _masterIndex == null)
+                return;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            _ftsIndex.Clear();
+
+            int totalDocs = 0;
+            int totalEntries = _masterIndex.TotalEntries;
+            int processed = 0;
+            int lastProgress = -1;
+            var progressLock = new object();
+
+            Console.WriteLine();
+            CuteLog.WriteLine($"[FTS] 开始全量重建索引，共 {totalEntries} 条文档喵~");
+
+            foreach (var shard in _masterIndex.Shards)
+            {
+                try
+                {
+                    string shardPath = Path.Combine(_ragRoot, shard.Id);
+                    var offsetIndex = LoadOffsetIndexFromPath(shardPath);
+
+                    var validEntries = offsetIndex.Entries
+                        .Where(kv => !kv.Value.IsDeleted)
+                        .ToList();
+
+                    if (validEntries.Count == 0) continue;
+
+                    var ids = validEntries.Select(kv => kv.Key).ToList();
+                    var texts = BatchReadSourceText(shard.Id, ids);
+
+                    var docs = new Dictionary<string, string>();
+                    foreach (var (id, text) in texts)
+                    {
+                        if (!string.IsNullOrEmpty(text))
+                            docs[id] = text;
+                    }
+
+                    if (docs.Count > 0)
+                    {
+                        _ftsIndex.IndexDocuments(docs);
+                        totalDocs += docs.Count;
+                    }
+
+                    processed += validEntries.Count;
+
+                    lock (progressLock)
+                    {
+                        int progress = totalEntries > 0 ? (int)(processed * 100.0 / totalEntries) : 100;
+                        if (progress != lastProgress)
+                        {
+                            lastProgress = progress;
+                            PrintProgressBar(progress, processed, totalEntries, sw.Elapsed);
+                        }
+                    }
+
+                    CuteLog.WriteLine($"\n[FTS] 分片 {shard.Id}: 索引 {docs.Count} 篇文档");
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[FTS] 分片 {shard.Id} 索引失败: {ex.Message}");
+                }
+            }
+
+            _ftsIndex.Flush();
+            sw.Stop();
+
+            PrintProgressBar(100, totalDocs, totalDocs, sw.Elapsed);
+            Console.WriteLine();
+            CuteLog.WriteLine($"[FTS] 全量重建完成: {totalDocs} 篇文档, 耗时 {FormatDuration(sw.Elapsed)}");
+            Console.WriteLine();
+        }
+
+        /// <summary>
+        /// 打印控制台进度条
+        /// </summary>
+        private static void PrintProgressBar(int percent, int processed, int total, TimeSpan elapsed)
+        {
+            int barWidth = 40;
+            int filled = (int)(barWidth * percent / 100.0);
+            string bar = new string('█', filled) + new string('░', barWidth - filled);
+
+            string speed = elapsed.TotalSeconds > 0
+                ? $"{processed / elapsed.TotalSeconds:F0} 条/秒"
+                : "计算中...";
+
+            string eta = percent > 0 && percent < 100
+                ? $"ETA {FormatDuration(TimeSpan.FromSeconds(elapsed.TotalSeconds * (100 - percent) / percent))}"
+                : "";
+
+            Console.Write($"\r  {bar} {percent,3}%  {processed}/{total}  {speed}  {eta}");
+        }
+
+        /// <summary>
+        /// 格式化时间跨度为易读字符串
+        /// </summary>
+        private static string FormatDuration(TimeSpan ts)
+        {
+            if (ts.TotalMinutes < 1)
+                return $"{ts.Seconds}s";
+            if (ts.TotalHours < 1)
+                return $"{(int)ts.TotalMinutes}m{ts.Seconds}s";
+            return $"{(int)ts.TotalHours}h{(int)ts.Minutes}m";
+        }
+
+        /// <summary>
+        /// 获取 FTS 索引统计信息
+        /// </summary>
+        public FTSStats GetFTSStats()
+        {
+            return _ftsIndex?.GetStats() ?? new FTSStats();
+        }
+
+        /// <summary>
+        /// 直接使用 FTS 全文检索（不含向量重排）
+        /// </summary>
+        public List<SearchResult> SearchFTS(string query, int topK = 10)
+        {
+            if (_ftsIndex == null || string.IsNullOrWhiteSpace(query))
+                return new List<SearchResult>();
+
+            var ftsResults = _ftsIndex.Search(query, topK, 0.0);
+            if (ftsResults.Count == 0)
+                return new List<SearchResult>();
+
+            var results = new List<SearchResult>();
+            var masterIndex = GetMasterIndex();
+
+            foreach (var fr in ftsResults)
+            {
+                string? text = null;
+                string? shardId = null;
+
+                foreach (var shard in masterIndex.Shards)
+                {
+                    string shardPath = Path.Combine(_ragRoot, shard.Id);
+                    var offsetIndex = LoadOffsetIndexFromPath(shardPath);
+                    if (offsetIndex.Entries.ContainsKey(fr.DocId))
+                    {
+                        shardId = shard.Id;
+                        text = ReadSourceText(shard.Id, fr.DocId);
+                        break;
+                    }
+                }
+
+                if (text != null)
+                {
+                    results.Add(new SearchResult
+                    {
+                        Id = fr.DocId,
+                        Score = (float)fr.Score,
+                        Text = text,
+                        ShardId = shardId ?? ""
+                    });
+                }
+            }
+
+            return results;
         }
 
         #endregion
@@ -913,15 +1387,15 @@ namespace RagSystem.Shard
 
                 if (!File.Exists(dataBinPath) || !File.Exists(data2BinPath))
                 {
-                    Console.WriteLine($"[ShardManager] 分片 {shardId} 的二进制文件不存在，无法重建");
+                    CuteLog.WriteLine($"[ShardManager] 分片 {shardId} 的二进制文件不存在，无法重建");
                     SaveOffsetIndex(shardPath, newIndex);
                     return newIndex;
                 }
 
                 // 流式遍历 data.bin 和 data2.bin，逐条重建索引
-                using var dataFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var dataFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var dataBr = new BinaryReader(dataFs, Encoding.UTF8, false);
-                using var srcFs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var srcFs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var srcBr = new BinaryReader(srcFs, Encoding.UTF8, false);
 
                 while (dataFs.Position < dataFs.Length && srcFs.Position < srcFs.Length)
@@ -959,7 +1433,7 @@ namespace RagSystem.Shard
                 SaveOffsetIndex(shardPath, newIndex);
                 UpdateShardCount(shardId, newIndex);
 
-                Console.WriteLine($"[ShardManager] 分片 {shardId} 重建完成: {newIndex.Entries.Count} 条");
+                CuteLog.WriteLine($"[ShardManager] 分片 {shardId} 重建完成: {newIndex.Entries.Count} 条");
                 return newIndex;
             }
         }
@@ -984,10 +1458,12 @@ namespace RagSystem.Shard
         private void UpdateShardCount(string shardId, OffsetIndex offsetIndex)
         {
             int activeCount = offsetIndex.Entries.Values.Count(e => !e.IsDeleted);
+            int deletedCount = offsetIndex.Entries.Values.Count(e => e.IsDeleted);
             var shardInfo = _masterIndex!.Shards.FirstOrDefault(s => s.Id == shardId);
             if (shardInfo != null)
             {
                 shardInfo.EntryCount = activeCount;
+                shardInfo.DeletedCount = deletedCount;
                 shardInfo.UpdatedAt = Now();
             }
             _masterIndex.TotalEntries = _masterIndex.Shards.Sum(s => s.EntryCount);
@@ -999,7 +1475,7 @@ namespace RagSystem.Shard
         private void SaveMasterIndex()
         {
             string json = JsonSerializer.Serialize(_masterIndex, JsonOpts.Indented);
-            File.WriteAllText(_indexPath, json, Encoding.UTF8);
+            WriteAllTextShared(_indexPath, json);
         }
 
         private OffsetIndex LoadOffsetIndexFromPath(string shardPath)
@@ -1008,7 +1484,7 @@ namespace RagSystem.Shard
             if (!File.Exists(path))
                 return new OffsetIndex { ShardId = Path.GetFileName(shardPath), CreatedAt = Now(), UpdatedAt = Now() };
 
-            string json = File.ReadAllText(path);
+            string json = ReadAllTextShared(path);
             return JsonSerializer.Deserialize<OffsetIndex>(json) ?? new OffsetIndex();
         }
 
@@ -1016,7 +1492,63 @@ namespace RagSystem.Shard
         {
             string path = Path.Combine(shardPath, "offset.index");
             string json = JsonSerializer.Serialize(offsetIndex, JsonOpts.Indented);
-            File.WriteAllText(path, json, Encoding.UTF8);
+            WriteAllTextShared(path, json);
+        }
+
+        /// <summary>
+        /// 以共享读写方式写入文本文件，避免与备份读取冲突
+        /// </summary>
+        private static void WriteAllTextShared(string path, string content)
+        {
+            const int maxRetries = 20;
+            Exception? lastException = null;
+            byte[] bytes = Encoding.UTF8.GetBytes(content);
+
+            for (int attempt = 0; attempt <= maxRetries; attempt++)
+            {
+                try
+                {
+                    using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                    return;
+                }
+                catch (IOException ex) when (attempt < maxRetries)
+                {
+                    lastException = ex;
+                    int delayMs = (int)Math.Pow(2, Math.Min(attempt, 6)) * 50 + Random.Shared.Next(0, 50);
+                    Thread.Sleep(delayMs);
+                }
+            }
+
+            throw new IOException($"写入文件失败: {path}，已重试 {maxRetries} 次，上次错误: {lastException?.Message}");
+        }
+
+        /// <summary>
+        /// 以共享读写方式读取文本文件，避免与写入操作冲突
+        /// </summary>
+        private static string ReadAllTextShared(string path)
+        {
+            const int maxRetries = 20;
+            Exception? lastException = null;
+
+            for (int attempt = 0; attempt <= maxRetries; attempt++)
+            {
+                try
+                {
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new StreamReader(fs, Encoding.UTF8);
+                    return reader.ReadToEnd();
+                }
+                catch (IOException ex) when (attempt < maxRetries)
+                {
+                    lastException = ex;
+                    int delayMs = (int)Math.Pow(2, Math.Min(attempt, 6)) * 50 + Random.Shared.Next(0, 50);
+                    Thread.Sleep(delayMs);
+                }
+            }
+
+            throw new IOException($"读取文件失败: {path}，已重试 {maxRetries} 次，上次错误: {lastException?.Message}");
         }
 
         /// <summary>
@@ -1030,6 +1562,163 @@ namespace RagSystem.Shard
         }
 
         private static string Now() => DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+
+        #endregion
+
+        #region 分片写入队列
+
+        /// <summary>
+        /// 分片写入队列 - 批量合并写入，减少文件打开/关闭次数
+        /// 解决并发写入导致的文件锁定问题
+        /// </summary>
+        private class ShardWriteQueue
+        {
+            private readonly ShardManager _manager;
+            private readonly string _shardId;
+            private readonly object _queueLock = new();
+            private readonly Queue<PendingWriteItem> _pendingQueue = new();
+            private bool _isProcessing = false;
+
+            public ShardWriteQueue(ShardManager manager, string shardId)
+            {
+                _manager = manager;
+                _shardId = shardId;
+            }
+
+            public Task<List<string>> EnqueueAsync(
+                List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> items)
+            {
+                var tcs = new TaskCompletionSource<List<string>>();
+                var item = new PendingWriteItem { Items = items, Tcs = tcs };
+
+                bool shouldStartProcessing = false;
+
+                lock (_queueLock)
+                {
+                    _pendingQueue.Enqueue(item);
+                    if (!_isProcessing)
+                    {
+                        _isProcessing = true;
+                        shouldStartProcessing = true;
+                    }
+                }
+
+                if (shouldStartProcessing)
+                {
+                    _ = Task.Run(ProcessQueueAsync);
+                }
+
+                return tcs.Task;
+            }
+
+            private async Task ProcessQueueAsync()
+            {
+                var allItems = new List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)>();
+                var allTcs = new List<(TaskCompletionSource<List<string>> tcs, int itemCount)>();
+
+                lock (_queueLock)
+                {
+                    while (_pendingQueue.Count > 0)
+                    {
+                        var item = _pendingQueue.Dequeue();
+                        allItems.AddRange(item.Items);
+                        allTcs.Add((item.Tcs, item.Items.Count));
+                    }
+                }
+
+                if (allItems.Count == 0)
+                {
+                    lock (_queueLock)
+                    {
+                        _isProcessing = false;
+                    }
+                    return;
+                }
+
+                try
+                {
+                    var shardLockObj = _shardWriteLocks.GetOrAdd(_shardId, _ => new object());
+                    List<string> allEntryIds = new List<string>();
+
+                    await Task.Run(() =>
+                    {
+                        lock (shardLockObj)
+                        {
+                            const int maxRetries = 10;
+                            Exception? lastException = null;
+
+                            for (int attempt = 0; attempt <= maxRetries; attempt++)
+                            {
+                                try
+                                {
+                                    allEntryIds = _manager.AddEntriesExCore(_shardId, allItems);
+                                    return;
+                                }
+                                catch (IOException ex) when (attempt < maxRetries && IsFileLockErrorStatic(ex))
+                                {
+                                    lastException = ex;
+                                    int baseDelay = (int)Math.Pow(2, Math.Min(attempt, 6)) * 50;
+                                    int jitter = Random.Shared.Next(0, 50);
+                                    int delayMs = baseDelay + jitter;
+                                    CuteLog.WriteLine($"[ShardManager] ⚠️ 文件锁定，{delayMs}ms 后重试 ({attempt + 1}/{maxRetries}): {ex.Message}");
+                                    Thread.Sleep(delayMs);
+                                }
+                            }
+
+                            throw new IOException($"写入分片 {_shardId} 失败，已重试 {maxRetries} 次，上次错误: {lastException?.Message}");
+                        }
+                    });
+
+                    int offset = 0;
+                    foreach (var (tcs, count) in allTcs)
+                    {
+                        tcs.SetResult(allEntryIds.Skip(offset).Take(count).ToList());
+                        offset += count;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    foreach (var (tcs, _) in allTcs)
+                    {
+                        tcs.SetException(ex);
+                    }
+                }
+                finally
+                {
+                    bool hasMore = false;
+                    lock (_queueLock)
+                    {
+                        if (_pendingQueue.Count > 0)
+                        {
+                            hasMore = true;
+                        }
+                        else
+                        {
+                            _isProcessing = false;
+                        }
+                    }
+
+                    if (hasMore)
+                    {
+                        _ = Task.Run(ProcessQueueAsync);
+                    }
+                }
+            }
+
+            private static bool IsFileLockErrorStatic(IOException ex)
+            {
+                int hresult = System.Runtime.InteropServices.Marshal.GetHRForException(ex);
+                // ERROR_SHARING_VIOLATION = 0x80070020
+                // ERROR_LOCK_VIOLATION = 0x80070021
+                return hresult == unchecked((int)0x80070020) || hresult == unchecked((int)0x80070021);
+            }
+
+            private class PendingWriteItem
+            {
+                public List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)> Items { get; set; } = new();
+                public TaskCompletionSource<List<string>> Tcs { get; set; } = new();
+            }
+        }
 
         #endregion
     }
@@ -1084,6 +1773,9 @@ namespace RagSystem.Shard
 
         [JsonPropertyName("entry_count")]
         public int EntryCount { get; set; } = 0;
+
+        [JsonPropertyName("deleted_count")]
+        public int DeletedCount { get; set; } = 0;
 
         [JsonPropertyName("is_readonly")]
         public bool IsReadOnly { get; set; } = false;
@@ -1147,6 +1839,9 @@ namespace RagSystem.Shard
         [JsonPropertyName("category")]
         public string Category { get; set; } = "";
 
+        [JsonPropertyName("tags")]
+        public List<string> Tags { get; set; } = new();
+
         [JsonPropertyName("chunk_index")]
         public int ChunkIndex { get; set; }
 
@@ -1171,6 +1866,7 @@ namespace RagSystem.Shard
         public string ShardId { get; set; } = "";
         public string Source { get; set; } = "";
         public string Category { get; set; } = "";
+        public List<string> Tags { get; set; } = new();
         public int ChunkIndex { get; set; }
         public int TotalChunks { get; set; }
         public string Timestamp { get; set; } = "";

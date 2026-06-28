@@ -166,11 +166,11 @@ namespace RagSystem.Shard
                 return new List<SearchCandidate>();
             }
 
-            // 读取 offset_index
+            // 读取 offset_index（使用共享读写+删除，避免与写入/替换冲突）
             OffsetIndex? offsetIndex;
             try
             {
-                string json = File.ReadAllText(offsetIndexPath);
+                string json = ReadOffsetIndexJson(offsetIndexPath);
                 offsetIndex = JsonSerializer.Deserialize<OffsetIndex>(json);
             }
             catch (Exception ex)
@@ -195,7 +195,7 @@ namespace RagSystem.Shard
 
             // 先读一条获取维度
             int dim = 0;
-            using (var probeFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var probeFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 foreach (var (_, entry) in offsetIndex.Entries)
                 {
@@ -274,7 +274,7 @@ namespace RagSystem.Shard
         {
             var candidates = new List<SearchCandidate>(offsetIndex.Entries.Count);
 
-            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
             // 预分配字节缓冲区（一次读取一条向量的原始字节）
             int headerSize = 4; // int32 dim
@@ -337,14 +337,14 @@ namespace RagSystem.Shard
             OffsetIndex? offsetIndex;
             try
             {
-                string json = File.ReadAllText(offsetIndexPath);
+                string json = ReadOffsetIndexJson(offsetIndexPath);
                 offsetIndex = JsonSerializer.Deserialize<OffsetIndex>(json);
             }
             catch { return candidates; }
 
             if (offsetIndex?.Entries == null) return candidates;
 
-            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
             foreach (var (id, entry) in offsetIndex.Entries)
@@ -443,6 +443,16 @@ namespace RagSystem.Shard
                 MaxMemoryMB = _maxMemoryBytes / 1024 / 1024,
                 Shards = shards.OrderByDescending(s => s.LastAccess).ToList()
             };
+        }
+
+        /// <summary>
+        /// 以共享读写+删除方式读取 offset.index，避免与并发写入/替换冲突
+        /// </summary>
+        private static string ReadOffsetIndexJson(string path)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(fs, Encoding.UTF8);
+            return reader.ReadToEnd();
         }
 
         private class CachedShard

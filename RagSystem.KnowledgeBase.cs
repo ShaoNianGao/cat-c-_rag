@@ -1,0 +1,368 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using RagSystem.Cache;
+using RagSystem.Config;
+using RagSystem.Shard;
+
+namespace RagSystem.KB
+{
+    /// <summary>
+    /// 多知识库管理器
+    /// 
+    /// 目录结构：
+    ///   rag_data/
+    ///     ├── knowledge_bases.json    # 知识库列表（元数据）
+    ///     ├── default/                # 默认知识库（兼容旧数据）
+    ///     │   ├── index.json
+    ///     │   ├── fts_index.meta.json
+    ///     │   ├── fts_index.postings.bin
+    ///     │   ├── shard_xxx/
+    ///     │   └── cache/
+    ///     └── my_kb/                  # 用户创建的知识库
+    ///         ├── index.json
+    ///         └── ...
+    /// 
+    /// 功能：
+    ///   1. 知识库 CRUD（创建/列表/删除）
+    ///   2. 每个知识库独立分片、独立缓存、独立备份
+    ///   3. 知识库元数据（名称、描述、创建时间）
+    ///   4. 延迟加载实例，不使用的知识库不占内存
+    /// </summary>
+    public class KnowledgeBaseManager
+    {
+        private static readonly Lazy<KnowledgeBaseManager> _instance =
+            new Lazy<KnowledgeBaseManager>(() => new KnowledgeBaseManager());
+        public static KnowledgeBaseManager Instance => _instance.Value;
+
+        private readonly string _rootDir;
+        private readonly string _metaPath;
+        private readonly object _lock = new();
+
+        private KBMetaFile? _meta;
+        private readonly Dictionary<string, ShardManager> _shardManagers = new();
+        private readonly Dictionary<string, QueryCacheManager> _cacheManagers = new();
+
+        private KnowledgeBaseManager()
+        {
+            _rootDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag");
+            _metaPath = Path.Combine(_rootDir, "knowledge_bases.json");
+            LoadOrCreateMeta();
+        }
+
+        #region 元数据
+
+        private void LoadOrCreateMeta()
+        {
+            if (!Directory.Exists(_rootDir))
+                Directory.CreateDirectory(_rootDir);
+
+            if (File.Exists(_metaPath))
+            {
+                try
+                {
+                    var json = File.ReadAllText(_metaPath, Encoding.UTF8);
+                    _meta = JsonSerializer.Deserialize<KBMetaFile>(json);
+                    if (_meta != null && _meta.KnowledgeBases != null)
+                    {
+                        CuteLog.WriteLine($"[KB] 加载知识库列表: {_meta.KnowledgeBases.Count} 个知识库");
+                        EnsureDefaultKB();
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[KB] 知识库列表加载失败，重建: {ex.Message}");
+                }
+            }
+
+            _meta = new KBMetaFile();
+            EnsureDefaultKB();
+            SaveMeta();
+        }
+
+        private void EnsureDefaultKB()
+        {
+            if (_meta == null || _meta.KnowledgeBases == null) return;
+
+            var defaultKb = _meta.KnowledgeBases.FirstOrDefault(k => k.Id == "default");
+            if (defaultKb == null)
+            {
+                defaultKb = new KBInfo
+                {
+                    Id = "default",
+                    Name = "默认知识库",
+                    Description = "系统默认知识库，兼容历史数据",
+                    CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    IsDefault = true
+                };
+                _meta.KnowledgeBases.Insert(0, defaultKb);
+                SaveMeta();
+            }
+
+            // default 知识库直接用根目录，保持向后兼容
+            if (!Directory.Exists(_rootDir))
+            {
+                Directory.CreateDirectory(_rootDir);
+                CuteLog.WriteLine($"[KB] 创建默认知识库目录: {_rootDir}");
+            }
+        }
+
+        private void SaveMeta()
+        {
+            try
+            {
+                var options = new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                };
+                var json = JsonSerializer.Serialize(_meta, options);
+                File.WriteAllText(_metaPath, json, Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                CuteLog.WriteLine($"[KB] 保存知识库列表失败: {ex.Message}");
+            }
+        }
+
+        #endregion
+
+        #region 知识库 CRUD
+
+        /// <summary>
+        /// 获取所有知识库列表
+        /// </summary>
+        public List<KBInfo> ListKnowledgeBases()
+        {
+            lock (_lock)
+            {
+                return _meta?.KnowledgeBases ?? new List<KBInfo>();
+            }
+        }
+
+        /// <summary>
+        /// 获取指定知识库信息
+        /// </summary>
+        public KBInfo? GetKnowledgeBase(string kbId)
+        {
+            lock (_lock)
+            {
+                return _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+            }
+        }
+
+        /// <summary>
+        /// 创建新知识库
+        /// </summary>
+        public KBInfo? CreateKnowledgeBase(string name, string? description = null)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return null;
+
+            string kbId = GenerateKbId(name);
+
+            lock (_lock)
+            {
+                if (_meta?.KnowledgeBases?.Any(k => k.Id == kbId) == true)
+                {
+                    CuteLog.WriteLine($"[KB] 知识库已存在: {kbId}");
+                    return null;
+                }
+
+                string kbsDir = Path.Combine(_rootDir, "kbs");
+                if (!Directory.Exists(kbsDir))
+                    Directory.CreateDirectory(kbsDir);
+
+                string kbDir = Path.Combine(kbsDir, kbId);
+                if (Directory.Exists(kbDir))
+                {
+                    CuteLog.WriteLine($"[KB] 知识库目录已存在: {kbDir}");
+                    return null;
+                }
+
+                Directory.CreateDirectory(kbDir);
+
+                var kbInfo = new KBInfo
+                {
+                    Id = kbId,
+                    Name = name.Trim(),
+                    Description = description?.Trim() ?? "",
+                    CreatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    IsDefault = false
+                };
+
+                _meta!.KnowledgeBases!.Add(kbInfo);
+                SaveMeta();
+
+                var shardManager = GetShardManager(kbId);
+                shardManager.Initialize();
+
+                CuteLog.WriteLine($"[KB] 创建知识库: {name} (id={kbId})");
+                return kbInfo;
+            }
+        }
+
+        /// <summary>
+        /// 更新知识库信息
+        /// </summary>
+        public bool UpdateKnowledgeBase(string kbId, string? name = null, string? description = null)
+        {
+            lock (_lock)
+            {
+                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (kb == null) return false;
+                if (kb.IsDefault) return false;
+
+                if (!string.IsNullOrWhiteSpace(name))
+                    kb.Name = name.Trim();
+                if (description != null)
+                    kb.Description = description.Trim();
+
+                kb.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                SaveMeta();
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 删除知识库
+        /// </summary>
+        public bool DeleteKnowledgeBase(string kbId)
+        {
+            if (kbId == "default") return false;
+
+            lock (_lock)
+            {
+                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (kb == null) return false;
+
+                _meta.KnowledgeBases.Remove(kb);
+
+                _shardManagers.Remove(kbId);
+                _cacheManagers.Remove(kbId);
+
+                string kbDir = Path.Combine(_rootDir, "kbs", kbId);
+                try
+                {
+                    if (Directory.Exists(kbDir))
+                        Directory.Delete(kbDir, recursive: true);
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[KB] 删除知识库目录失败: {ex.Message}");
+                }
+
+                SaveMeta();
+                CuteLog.WriteLine($"[KB] 删除知识库: {kb.Name} (id={kbId})");
+                return true;
+            }
+        }
+
+        #endregion
+
+        #region 实例获取
+
+        /// <summary>
+        /// 获取指定知识库的分片管理器（延迟初始化）
+        /// </summary>
+        public ShardManager GetShardManager(string kbId)
+        {
+            lock (_lock)
+            {
+                if (_shardManagers.TryGetValue(kbId, out var mgr))
+                    return mgr;
+
+                string kbDir = GetKBRoot(kbId);
+                mgr = new ShardManager(kbDir);
+                mgr.Initialize();
+                _shardManagers[kbId] = mgr;
+                return mgr;
+            }
+        }
+
+        /// <summary>
+        /// 获取指定知识库的缓存管理器（延迟初始化）
+        /// </summary>
+        public QueryCacheManager GetCacheManager(string kbId)
+        {
+            lock (_lock)
+            {
+                if (_cacheManagers.TryGetValue(kbId, out var mgr))
+                    return mgr;
+
+                string cacheDir = Path.Combine(GetKBRoot(kbId), "cache");
+                mgr = new QueryCacheManager(cacheDir);
+                _cacheManagers[kbId] = mgr;
+                return mgr;
+            }
+        }
+
+        /// <summary>
+        /// 获取知识库根目录
+        /// </summary>
+        public string GetKBRoot(string kbId)
+        {
+            if (kbId == "default")
+                return _rootDir;
+            return Path.Combine(_rootDir, "kbs", kbId);
+        }
+
+        #endregion
+
+        #region 工具方法
+
+        private static string GenerateKbId(string name)
+        {
+            string cleaned = string.Join("_", name.Split(
+                Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
+            if (cleaned.Length > 32)
+                cleaned = cleaned.Substring(0, 32);
+            cleaned = cleaned.Trim();
+            if (string.IsNullOrEmpty(cleaned))
+                cleaned = "kb_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            return cleaned.ToLowerInvariant();
+        }
+
+        #endregion
+    }
+
+    #region 数据模型
+
+    public class KBMetaFile
+    {
+        [JsonPropertyName("version")]
+        public int Version { get; set; } = 1;
+
+        [JsonPropertyName("knowledge_bases")]
+        public List<KBInfo> KnowledgeBases { get; set; } = new();
+    }
+
+    public class KBInfo
+    {
+        [JsonPropertyName("id")]
+        public string Id { get; set; } = "";
+
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = "";
+
+        [JsonPropertyName("description")]
+        public string Description { get; set; } = "";
+
+        [JsonPropertyName("created_at")]
+        public string CreatedAt { get; set; } = "";
+
+        [JsonPropertyName("updated_at")]
+        public string? UpdatedAt { get; set; }
+
+        [JsonPropertyName("is_default")]
+        public bool IsDefault { get; set; }
+    }
+
+    #endregion
+}

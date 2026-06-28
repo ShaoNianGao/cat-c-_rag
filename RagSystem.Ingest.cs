@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using RagSystem.Config;
 using RagSystem.Embedding;
+using RagSystem.KB;
 using RagSystem.Shard;
 using RagSystem.Threading;
 using RagSystem.Ws;
@@ -87,21 +88,23 @@ namespace RagSystem.Ingest
         }
 
         /// <summary>
-        /// 长文本自动分块入库
+        /// 文本入库（自动分块 + 全量并行 Embedding + 熔断保护 + 批量写入）
         /// 
-        /// 流程（三阶段流水线 + 熔断保护）：
+        /// 流程：
         ///   阶段0: 预检查 Embedding 服务可用性
-        ///   阶段1: 多线程并行切片 + Embedding（错误熔断：连续失败 5 次自动停止）
+        ///   阶段1: 切片（自动分块 + 重叠）
         ///   阶段2: 全部结果缓存到内存（去重过滤）
         ///   阶段3: 一次性批量写入磁盘（单次文件打开 + 重试）
         /// 
         /// 大数据量时自动按内存阈值分批写入，防止 OOM
         /// </summary>
         public async Task<IngestResult> IngestWithChunksAsync(string text, string source = "direct",
-            WsClientContext? client = null)
+            List<string>? tags = null, string kbId = "default", WsClientContext? client = null)
         {
             if (string.IsNullOrWhiteSpace(text))
                 throw new ArgumentException("入库文本不能为空");
+
+            var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
 
             int chunkSize = ConfigManager.GetEnvInt("RAG_CHUNK_SIZE", 500);
             int chunkOverlap = ConfigManager.GetEnvInt("RAG_CHUNK_OVERLAP", 50);
@@ -273,7 +276,7 @@ namespace RagSystem.Ingest
                             continue;
                         }
 
-                        if (ShardManager.Instance.IsDuplicate(chunk.Text))
+                        if (shardMgr.IsDuplicate(chunk.Text))
                         {
                             Interlocked.Increment(ref skipped);
                             continue;
@@ -306,11 +309,11 @@ namespace RagSystem.Ingest
                         await ProgressAsync(client, "ingest",
                             $"💾 一次性写入 {bufferList.Count} 条到磁盘...");
 
-                        var shard = ShardManager.Instance.GetOrCreateActiveShard();
+                        var shard = shardMgr.GetOrCreateActiveShard();
                         var writeItems = bufferList.Select(b =>
-                            (b.vector, b.text, (string?)null, source, b.chunkIndex, b.totalChunks)).ToList();
+                            (b.vector, b.text, (string?)null, source, tags, b.chunkIndex, b.totalChunks)).ToList();
 
-                        var entryIds = ShardManager.Instance.AddEntriesEx(shard.Id, writeItems);
+                        var entryIds = await shardMgr.AddEntriesExAsync(shard.Id, writeItems);
                         inserted = entryIds.Count;
                     }
                     else
@@ -330,11 +333,11 @@ namespace RagSystem.Ingest
                             await ProgressAsync(client, "ingest",
                                 $"💾 分批写入 {b + 1}/{totalBatches}: {count} 条...");
 
-                            var shard = ShardManager.Instance.GetOrCreateActiveShard();
+                            var shard = shardMgr.GetOrCreateActiveShard();
                             var writeItems = batch.Select(item =>
-                                (item.vector, item.text, (string?)null, source, item.chunkIndex, item.totalChunks)).ToList();
+                                (item.vector, item.text, (string?)null, source, tags, item.chunkIndex, item.totalChunks)).ToList();
 
-                            var entryIds = ShardManager.Instance.AddEntriesEx(shard.Id, writeItems);
+                            var entryIds = await shardMgr.AddEntriesExAsync(shard.Id, writeItems);
                             Interlocked.Add(ref inserted, entryIds.Count);
                         }
                     }
@@ -570,9 +573,9 @@ namespace RagSystem.Ingest
 
                         var shard = ShardManager.Instance.GetOrCreateActiveShard();
                         var writeItems = bufferList.Select(b =>
-                            (b.vector, b.text, (string?)null, source, 0, 0)).ToList();
+                            (b.vector, b.text, (string?)null, source, (List<string>?)null, 0, 0)).ToList();
 
-                        var entryIds = ShardManager.Instance.AddEntriesEx(shard.Id, writeItems);
+                        var entryIds = await ShardManager.Instance.AddEntriesExAsync(shard.Id, writeItems);
                         inserted = entryIds.Count;
                     }
                     else
@@ -594,9 +597,9 @@ namespace RagSystem.Ingest
 
                             var shard = ShardManager.Instance.GetOrCreateActiveShard();
                             var writeItems = batch.Select(item =>
-                                (item.vector, item.text, (string?)null, source, 0, 0)).ToList();
+                                (item.vector, item.text, (string?)null, source, (List<string>?)null, 0, 0)).ToList();
 
-                            var entryIds = ShardManager.Instance.AddEntriesEx(shard.Id, writeItems);
+                            var entryIds = await ShardManager.Instance.AddEntriesExAsync(shard.Id, writeItems);
                             Interlocked.Add(ref inserted, entryIds.Count);
                         }
                     }

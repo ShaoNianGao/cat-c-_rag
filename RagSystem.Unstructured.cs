@@ -132,7 +132,7 @@ namespace RagSystem.Unstructured
 
                 if (ingestTexts.Count == 1)
                 {
-                    ingestResult = await IngestService.Instance.IngestWithChunksAsync(ingestTexts[0], source, client);
+                    ingestResult = await IngestService.Instance.IngestWithChunksAsync(ingestTexts[0], source, null, "default", client);
                 }
                 else
                 {

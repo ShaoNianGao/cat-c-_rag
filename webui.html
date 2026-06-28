@@ -248,6 +248,7 @@ textarea.inp { resize: vertical; min-height: 80px; }
       </div>
       <div class="sidebar-nav">
         <div class="nav-item active" data-page="overview" onclick="switchPage('overview')"><span class="icon">📊</span>数据概览</div>
+        <div class="nav-item" data-page="knowledge" onclick="switchPage('knowledge')"><span class="icon">📚</span>知识库管理</div>
         <div class="nav-sep"></div>
         <div class="nav-item" data-page="ingest" onclick="switchPage('ingest')"><span class="icon">📥</span>入库操作</div>
         <div class="nav-item" data-page="recall" onclick="switchPage('recall')"><span class="icon">🔍</span>召回检索</div>
@@ -302,6 +303,39 @@ textarea.inp { resize: vertical; min-height: 80px; }
         </div>
       </div>
 
+      <!-- ===== Knowledge Base Page ===== -->
+      <div class="page" id="page-knowledge">
+        <div class="page-title">📚 知识库管理</div>
+        <div class="page-desc">创建和管理多个独立的知识库，每个库有独立的分片、缓存和备份</div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--green)"></span>创建知识库</h3>
+          <div class="row">
+            <div class="form-group" style="flex:1;">
+              <label class="field-label">库名 (ID)</label>
+              <input class="inp" id="newKbId" placeholder="如：my_knowledge_base" />
+            </div>
+            <div class="form-group" style="flex:2;">
+              <label class="field-label">显示名称</label>
+              <input class="inp" id="newKbName" placeholder="如：我的知识库" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="field-label">库描述 (给 Bot 看的介绍)</label>
+            <textarea class="inp" id="newKbDesc" rows="2" placeholder="描述这个知识库包含什么内容，适合回答什么类型的问题..."></textarea>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-green" onclick="createKnowledgeBase()">✨ 创建知识库</button>
+            <button class="btn btn-ghost" onclick="loadKnowledgeBases()">🔄 刷新列表</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot" style="background:var(--blue)"></span>知识库列表</h3>
+          <div id="kbList" style="display:flex;flex-direction:column;gap:8px;">
+            <div style="color:var(--text-dim);font-size:13px;">加载中...</div>
+          </div>
+        </div>
+      </div>
+
       <!-- ===== Ingest Page ===== -->
       <div class="page" id="page-ingest">
         <div class="page-title">📥 入库操作</div>
@@ -318,6 +352,18 @@ textarea.inp { resize: vertical; min-height: 80px; }
         </div>
         <div class="card">
           <h3><span class="dot" style="background:var(--blue)"></span>文本输入</h3>
+          <div class="row">
+            <div class="form-group">
+              <label class="field-label">目标知识库</label>
+              <select class="inp" id="ingestKbId">
+                <option value="default">默认知识库</option>
+              </select>
+            </div>
+            <div class="form-group" style="flex:2;">
+              <label class="field-label">标签 (逗号分隔，可选)</label>
+              <input class="inp" id="ingestTags" placeholder="如：log, chat, 0x001d" />
+            </div>
+          </div>
           <div class="form-group">
             <label class="field-label">文本内容</label>
             <textarea class="inp" id="ingestText" rows="6" placeholder="输入要入库的文本内容..."></textarea>
@@ -343,6 +389,18 @@ textarea.inp { resize: vertical; min-height: 80px; }
         <div class="page-title">🔍 召回检索</div>
         <div class="page-desc">输入查询，从知识库中检索相关内容</div>
         <div class="card">
+          <div class="row">
+            <div class="form-group">
+              <label class="field-label">目标知识库</label>
+              <select class="inp" id="recallKbId">
+                <option value="default">默认知识库</option>
+              </select>
+            </div>
+            <div class="form-group" style="flex:2;">
+              <label class="field-label">标签筛选 (逗号分隔，留空=全部)</label>
+              <input class="inp" id="recallTags" placeholder="如：log, chat, 0x001d" />
+            </div>
+          </div>
           <div class="form-group">
             <label class="field-label">查询内容</label>
             <textarea class="inp" id="recallQuery" rows="3" placeholder="输入你想查询的内容..."></textarea>
@@ -400,9 +458,61 @@ textarea.inp { resize: vertical; min-height: 80px; }
       <!-- ===== Backup Page ===== -->
       <div class="page" id="page-backup">
         <div class="page-title">💾 备份管理</div>
-        <div class="page-desc">配置 Alist 网盘备份，管理本地备份文件</div>
+        <div class="page-desc">配置 Alist 网盘备份，管理本地备份文件，支持按知识库或全库批量备份/回滚</div>
+        
+        <!-- 全库操作 -->
         <div class="card">
-          <h3><span class="dot" style="background:var(--yellow)"></span>Alist 配置</h3>
+          <h3><span class="dot" style="background:var(--accent)"></span>全库批量操作</h3>
+          <div class="row">
+            <div class="form-group">
+              <label class="field-label">全库操作</label>
+              <select class="inp" id="allBackupSelect">
+                <option value="">请选择...</option>
+                <option value="backup_all">全库增量备份（仅备份有变更的知识库）</option>
+                <option value="backup_all_full">全库强制备份（备份所有知识库）</option>
+                <option value="create_full">创建全库统一备份包</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <button class="btn btn-accent" onclick="executeAllBackup()">🚀 执行全库操作</button>
+            <button class="btn btn-blue" onclick="showAllBackupList()">📋 查看全库统一备份</button>
+          </div>
+          <div id="allBackupResult" style="margin-top:12px;"></div>
+        </div>
+
+        <!-- 全库统一备份列表 -->
+        <div class="card" id="allBackupListCard" style="display:none;">
+          <h3><span class="dot" style="background:var(--green)"></span>全库统一备份列表</h3>
+          <div id="allBackupList"><div class="empty-state"><div class="icon">📦</div><p>暂无全库统一备份</p></div></div>
+        </div>
+
+        <!-- 单个知识库备份 -->
+        <div class="card">
+          <h3><span class="dot" style="background:var(--yellow)"></span>按知识库备份/回滚</h3>
+          <div class="row">
+            <div class="form-group">
+              <label class="field-label">选择知识库</label>
+              <select class="inp" id="backupKbSelect">
+                <option value="default">默认知识库</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <button class="btn btn-green" onclick="backupSelectedKb()">📤 备份选中知识库</button>
+            <button class="btn btn-ghost" onclick="listKbBackups()">📋 查看该库备份</button>
+          </div>
+        </div>
+
+        <!-- 知识库备份列表 -->
+        <div class="card" id="kbBackupListCard" style="display:none;">
+          <h3><span class="dot" style="background:var(--blue)"></span><span id="kbBackupListTitle">知识库备份列表</span></h3>
+          <div id="kbBackupList"><div class="empty-state"><div class="icon">📦</div><p>暂无备份记录</p></div></div>
+        </div>
+
+        <!-- Alist 配置 -->
+        <div class="card">
+          <h3><span class="dot" style="background:var(--cyan)"></span>Alist 配置</h3>
           <div class="form-group"><label class="field-label">Alist API 地址</label><input class="inp" id="alistApiUrl" placeholder="http://127.0.0.1:5244/api" /></div>
           <div class="form-group"><label class="field-label">Alist Token</label><input class="inp" id="alistToken" type="password" placeholder="Alist 认证令牌" /></div>
           <div class="row">
@@ -412,11 +522,13 @@ textarea.inp { resize: vertical; min-height: 80px; }
           <div class="form-group"><label class="field-label">备份周期（小时）</label><input class="inp" id="alistInterval" type="number" value="24" /></div>
           <div style="display:flex;gap:8px;margin-top:4px;">
             <button class="btn btn-green" onclick="saveAlistConfig()">💾 保存配置</button>
-            <button class="btn btn-accent" onclick="triggerBackup()">📤 立即备份</button>
+            <button class="btn btn-accent" onclick="triggerBackup()">📤 立即备份（默认库）</button>
           </div>
         </div>
+
+        <!-- 旧版备份列表 -->
         <div class="card">
-          <h3><span class="dot" style="background:var(--blue)"></span>备份列表</h3>
+          <h3><span class="dot" style="background:var(--text-dim)"></span>旧版备份列表（兼容）</h3>
           <div id="backupList"><div class="empty-state"><div class="icon">📦</div><p>暂无备份记录</p></div></div>
         </div>
       </div>
@@ -594,6 +706,7 @@ function showMainApp() {
   loadAlistConfig();
   loadDocList();
   loadOverview();
+  loadKnowledgeBases();
   renderApiReference();
   refreshStatus();
 }
@@ -704,6 +817,37 @@ function handleWsMessage(msg) {
   if (action === 'console' && data.output) {
     appendConsole(data.output, data.isError);
   }
+  // ====== 多知识库备份响应处理 ======
+  if (action === 'list_kb_backups' && data.backups) {
+    showKbBackupList(data.kb_id, data.backups);
+  }
+  if (action === 'list_all_backups' && data.backups) {
+    showAllBackupListUI(data.backups);
+  }
+  if ((action === 'backup_all' || action === 'create_backup_all' || action === 'backup_kb' || action === 'restore_kb' || action === 'restore_all') && type === 'response') {
+    showAllBackupResult(data);
+  }
+  if (action === 'backup_all' && type === 'error') {
+    document.getElementById('allBackupResult').innerHTML = `<div style="color:var(--red);">❌ ${escHtml(message)}</div>`;
+  }
+  // ====== Knowledge Base ======
+  if (action === 'kb_list' && type === 'response' && data.knowledge_bases) {
+    renderKbList(data.knowledge_bases);
+  }
+  if (action === 'kb_create' && type === 'response') {
+    showToast(message || '知识库创建成功', 'success');
+    document.getElementById('newKbId').value = '';
+    document.getElementById('newKbName').value = '';
+    document.getElementById('newKbDesc').value = '';
+    loadKnowledgeBases();
+  }
+  if (action === 'kb_delete' && type === 'response') {
+    showToast(message || '知识库删除成功', 'success');
+    loadKnowledgeBases();
+  }
+  if (action === 'kb_status' && type === 'response') {
+    // 可以在这里处理单个知识库的状态
+  }
 
   // Update status bar from any message
   if (msg.onlineClients !== undefined) document.getElementById('stOnline').textContent = msg.onlineClients;
@@ -762,20 +906,26 @@ function submitIngestText() {
   if (!text) { showToast('请输入文本内容', 'warn'); return; }
   const category = document.getElementById('ingestCategory').value.trim() || null;
   const source = document.getElementById('ingestSource').value.trim() || 'manual';
-  addLog('info', '正在入库文本 (' + text.length + ' 字符)...');
-  wsSend({ action: 'ingest', text, source, category });
+  const kbId = document.getElementById('ingestKbId').value || 'default';
+  const tagsStr = document.getElementById('ingestTags').value.trim();
+  const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(t => t) : null;
+  addLog('info', `正在入库文本 (${text.length} 字符, 库=${kbId})...`);
+  wsSend({ action: 'ingest', text, source, category, kb_id: kbId, tags });
 }
 
 function submitIngestFiles() {
   if (selectedFiles.length === 0) { showToast('请先选择文件', 'warn'); return; }
   const source = document.getElementById('ingestSource').value.trim() || 'file_upload';
+  const kbId = document.getElementById('ingestKbId').value || 'default';
+  const tagsStr = document.getElementById('ingestTags').value.trim();
+  const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(t => t) : null;
   let processed = 0;
   selectedFiles.forEach(f => {
     const reader = new FileReader();
     reader.onload = () => {
       const text = reader.result;
-      addLog('info', `正在入库: ${f.name} (${formatSize(f.size)})`);
-      wsSend({ action: 'ingest', text, source: source + ':' + f.name });
+      addLog('info', `正在入库: ${f.name} (${formatSize(f.size)}, 库=${kbId})`);
+      wsSend({ action: 'ingest', text, source: source + ':' + f.name, kb_id: kbId, tags });
       processed++;
       if (processed >= selectedFiles.length) { selectedFiles = []; renderFileList(); }
     };
@@ -787,6 +937,7 @@ function clearIngestForm() {
   document.getElementById('ingestText').value = '';
   document.getElementById('ingestCategory').value = '';
   document.getElementById('ingestSource').value = '';
+  document.getElementById('ingestTags').value = '';
   selectedFiles = []; renderFileList();
 }
 
@@ -798,9 +949,13 @@ function submitRecall() {
   const useCache = document.getElementById('recallCache').checked && !deep;
   const timeFrom = document.getElementById('recallTimeFrom').value;
   const timeTo = document.getElementById('recallTimeTo').value;
-  addLog('info', '正在检索: ' + query.substring(0,50) + '...');
+  const kbId = document.getElementById('recallKbId').value || 'default';
+  const tagsStr = document.getElementById('recallTags').value.trim();
+  const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(t => t) : null;
+  addLog('info', `正在检索: ${query.substring(0,50)}... (库=${kbId})`);
   const params = {
     action: 'recall', query,
+    kb_id: kbId,
     top_k: parseInt(document.getElementById('recallTopK').value) || 5,
     temperature: parseFloat(document.getElementById('recallTemp').value) || 0.7,
     threshold: parseFloat(document.getElementById('recallThreshold').value) || 0.5,
@@ -808,6 +963,7 @@ function submitRecall() {
     deep_search: deep,
     use_cache: useCache
   };
+  if (tags && tags.length > 0) params.tags = tags;
   if (timeFrom) params.time_from = new Date(timeFrom).toISOString();
   if (timeTo) params.time_to = new Date(timeTo).toISOString();
   wsSend(params);
@@ -828,6 +984,10 @@ function showRecallResults(results) {
     if (r.shard_id) meta.push('分片: ' + escHtml(r.shard_id).substring(0,20));
     if (r.text_length) meta.push(r.text_length + ' 字符');
     if (r.chunk_index !== undefined && r.total_chunks) meta.push(`块 ${r.chunk_index+1}/${r.total_chunks}`);
+    const tagsHtml = (r.tags && r.tags.length > 0) 
+      ? '<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">' + r.tags.map(t => 
+          `<span style="background:rgba(64,196,255,0.15);color:var(--cyan);padding:2px 8px;border-radius:10px;font-size:11px;">${escHtml(t)}</span>`
+        ).join('') + '</div>' : '';
     return `<div class="result-card">
       <div class="result-meta">
         <span class="score" style="color:${scoreColor}">● ${(score*100).toFixed(1)}%</span>
@@ -836,6 +996,7 @@ function showRecallResults(results) {
         <span>#${i+1}</span>
       </div>
       <div class="result-text">${escHtml(r.text||'')}</div>
+      ${tagsHtml}
       <div style="display:flex;gap:6px;margin-top:8px;justify-content:flex-end;">
         <button class="btn btn-ghost btn-sm" onclick="copyText(this)" data-text="${escAttr(r.text||'')}">📋 复制</button>
         ${r.id && r.shard_id ? `<button class="btn btn-red btn-sm" onclick="deleteEntry('${escAttr(r.shard_id)}','${escAttr(r.id)}',this)">🗑️ 删除</button>` : ''}
@@ -899,6 +1060,143 @@ function showBackupList(backups) {
   el.innerHTML = backups.map(b =>
     `<div class="file-item"><span>💾</span><span class="fname">${escHtml(b.name||b.filename||'backup')}</span><span class="fsize">${b.size?formatSize(b.size):''}</span><span style="color:var(--text-dim);font-size:11px;">${b.date||b.time||''}</span></div>`
   ).join('');
+}
+
+// ====== 多知识库备份管理 ======
+function backupSelectedKb() {
+  const kbId = document.getElementById('backupKbSelect').value || 'default';
+  addLog('info', `正在备份知识库 ${kbId}...`);
+  wsSend({ action: 'backup_kb', kb_id: kbId });
+}
+
+function listKbBackups() {
+  const kbId = document.getElementById('backupKbSelect').value || 'default';
+  addLog('info', `正在获取知识库 ${kbId} 的备份列表...`);
+  wsSend({ action: 'list_kb_backups', kb_id: kbId });
+}
+
+function showKbBackupList(kbId, backups) {
+  const card = document.getElementById('kbBackupListCard');
+  const el = document.getElementById('kbBackupList');
+  const title = document.getElementById('kbBackupListTitle');
+  
+  card.style.display = 'block';
+  title.textContent = `知识库 "${kbId}" 的备份列表`;
+  
+  if (!backups || !backups.length) {
+    el.innerHTML = '<div class="empty-state"><div class="icon">📦</div><p>暂无备份记录</p></div>';
+    return;
+  }
+  
+  el.innerHTML = backups.map(b => `
+    <div style="background:rgba(31,37,64,0.6);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+        <span style="font-size:20px;">📦</span>
+        <div style="flex:1;">
+          <div style="font-weight:600;font-size:13px;">${escHtml(b.file_name)}</div>
+          <div style="font-size:11px;color:var(--text-dim);">${escHtml(b.date)} ${escHtml(b.modified_time||'')}</div>
+        </div>
+        <span style="color:var(--cyan);font-size:13px;">${b.size_mb || 0} MB</span>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-red btn-sm" onclick="confirmRestoreKb('${escAttr(kbId)}', '${escAttr(b.remote_path)}')">🔄 恢复</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function confirmRestoreKb(kbId, remotePath) {
+  if (!confirm(`确定要恢复知识库 "${kbId}" 吗？\n当前数据将被备份并替换！`)) return;
+  addLog('info', `正在恢复知识库 ${kbId}...`);
+  wsSend({ action: 'restore_kb', kb_id: kbId, remote_path: remotePath });
+}
+
+function executeAllBackup() {
+  const action = document.getElementById('allBackupSelect').value;
+  if (!action) { showToast('请选择要执行的操作', 'warn'); return; }
+  
+  switch (action) {
+    case 'backup_all':
+      addLog('info', '正在执行全库增量备份...');
+      wsSend({ action: 'backup_all' });
+      break;
+    case 'backup_all_full':
+      addLog('info', '正在执行全库强制备份...');
+      wsSend({ action: 'backup_all', force_full: true });
+      break;
+    case 'create_full':
+      addLog('info', '正在创建全库统一备份包...');
+      wsSend({ action: 'create_backup_all' });
+      break;
+  }
+}
+
+function showAllBackupList() {
+  const card = document.getElementById('allBackupListCard');
+  const el = document.getElementById('allBackupList');
+  card.style.display = 'block';
+  addLog('info', '正在获取全库统一备份列表...');
+  wsSend({ action: 'list_all_backups' });
+}
+
+function showAllBackupListUI(backups) {
+  const el = document.getElementById('allBackupList');
+  
+  if (!backups || !backups.length) {
+    el.innerHTML = '<div class="empty-state"><div class="icon">📦</div><p>暂无全库统一备份</p></div>';
+    return;
+  }
+  
+  el.innerHTML = backups.map(b => `
+    <div style="background:rgba(31,37,64,0.6);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+        <span style="font-size:20px;">🌐</span>
+        <div style="flex:1;">
+          <div style="font-weight:600;font-size:13px;">${escHtml(b.file_name)}</div>
+          <div style="font-size:11px;color:var(--text-dim);">${escHtml(b.date)} ${escHtml(b.modified_time||'')}</div>
+        </div>
+        <span style="color:var(--cyan);font-size:13px;">${b.size_mb || 0} MB</span>
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn btn-red btn-sm" onclick="confirmRestoreAll('${escAttr(b.remote_path)}')">🔄 全库恢复</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function confirmRestoreAll(remotePath) {
+  if (!confirm(`确定要执行全库批量恢复吗？\n所有知识库将被恢复到备份时的状态！\n此操作不可逆！`)) return;
+  addLog('warn', '正在执行全库批量恢复，请稍候...');
+  wsSend({ action: 'restore_all', remote_path: remotePath });
+}
+
+function showAllBackupResult(data) {
+  const el = document.getElementById('allBackupResult');
+  if (data.success) {
+    let html = `<div style="background:rgba(0,217,163,0.1);border:1px solid var(--green);border-radius:8px;padding:12px;">
+      <div style="color:var(--green);font-weight:600;margin-bottom:8px;">✅ ${escHtml(data.message)}</div>`;
+    
+    if (data.zip_size_mb) {
+      html += `<div style="font-size:12px;color:var(--text-dim);">ZIP 大小: ${data.zip_size_mb} MB</div>`;
+    }
+    if (data.results) {
+      html += `<div style="margin-top:8px;">`;
+      for (const [kbId, result] of Object.entries(data.results)) {
+        const color = result.success ? 'var(--green)' : 'var(--red)';
+        html += `<div style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:12px;">
+          <span style="color:${color};">${result.success ? '✅' : '❌'}</span>
+          <span>${escHtml(kbId)}: ${escHtml(result.message || '')}</span>
+        </div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</div>`;
+    el.innerHTML = html;
+  } else {
+    el.innerHTML = `<div style="background:rgba(255,82,82,0.1);border:1px solid var(--red);border-radius:8px;padding:12px;color:var(--red);">
+      ❌ ${escHtml(data.message)}
+    </div>`;
+  }
 }
 
 // ====== Console ======
@@ -1091,8 +1389,8 @@ async function refreshStatus() {
       document.getElementById('stUptime').textContent = '⏱ ' + (h>0?h+'h ':'') + (m>0?m+'m ':'') + s+'s';
     }
   } catch(e) {}
-  // Also request disk usage via WS
-  if (ws && ws.readyState === 1) wsSend({ action: 'db_status' });
+  // Also request disk usage via WS (聚合所有知识库)
+  if (ws && ws.readyState === 1) wsSend({ action: 'db_status', kb_id: 'all' });
   setTimeout(refreshStatus, 15000);
 }
 
@@ -1102,10 +1400,83 @@ function updateStatusFromMsg(d) {
   if (d.onlineClients !== undefined) document.getElementById('stOnline').textContent = d.onlineClients;
 }
 
+// ====== Knowledge Base (知识库管理) ======
+let currentKbList = [];
+
+function loadKnowledgeBases() {
+  if (ws && ws.readyState === 1) {
+    wsSend({ action: 'kb_list' });
+  }
+}
+
+function renderKbList(kbs) {
+  currentKbList = kbs || [];
+  const el = document.getElementById('kbList');
+  if (!kbs || kbs.length === 0) {
+    el.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">暂无知识库</div>';
+    return;
+  }
+  el.innerHTML = kbs.map(kb => `
+    <div style="background:rgba(31,37,64,0.6);border:1px solid var(--border);border-radius:10px;padding:14px;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+        <div style="width:36px;height:36px;border-radius:8px;background:linear-gradient(135deg,var(--accent),var(--blue));display:flex;align-items:center;justify-content:center;font-size:18px;">📚</div>
+        <div style="flex:1;">
+          <div style="font-weight:600;font-size:14px;">${escHtml(kb.name||kb.id)}</div>
+          <div style="font-size:11px;color:var(--text-dim);">ID: ${escHtml(kb.id)}</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          ${kb.id !== 'default' ? `<button class="btn btn-red btn-sm" onclick="deleteKb('${escAttr(kb.id)}')">🗑️ 删除</button>` : '<span class="badge badge-blue">系统默认</span>'}
+        </div>
+      </div>
+      ${kb.description ? `<div style="font-size:12px;color:var(--text-dim);line-height:1.6;margin-bottom:8px;">${escHtml(kb.description)}</div>` : ''}
+      <div style="display:flex;gap:16px;font-size:11px;color:var(--text-dim);">
+        <span>📝 ${kb.entry_count||0} 条</span>
+        <span>📦 ${kb.shard_count||0} 个分片</span>
+        <span>🕒 创建: ${escHtml(kb.created_at||'')}</span>
+      </div>
+    </div>
+  `).join('');
+  // 更新入库和检索页面的知识库下拉框
+  updateKbSelectors(kbs);
+}
+
+function updateKbSelectors(kbs) {
+  const selects = ['ingestKbId', 'recallKbId', 'backupKbSelect'];
+  selects.forEach(sid => {
+    const sel = document.getElementById(sid);
+    if (!sel) return;
+    const currentVal = sel.value;
+    sel.innerHTML = '';
+    kbs.forEach(kb => {
+      const opt = document.createElement('option');
+      opt.value = kb.id;
+      opt.textContent = (kb.name || kb.id) + (kb.id === 'default' ? ' (默认)' : '');
+      sel.appendChild(opt);
+    });
+    if (kbs.some(k => k.id === currentVal)) {
+      sel.value = currentVal;
+    }
+  });
+}
+
+function createKnowledgeBase() {
+  const id = document.getElementById('newKbId').value.trim();
+  const name = document.getElementById('newKbName').value.trim();
+  const desc = document.getElementById('newKbDesc').value.trim();
+  if (!id) { showToast('请输入库名 (ID)', 'warn'); return; }
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) { showToast('库名只能包含字母、数字、下划线和连字符', 'warn'); return; }
+  wsSend({ action: 'kb_create', kb_id: id, name: name || id, description: desc });
+}
+
+function deleteKb(kbId) {
+  if (!confirm(`确定要删除知识库 "${kbId}" 吗？\n所有数据将被永久删除，无法恢复！`)) return;
+  wsSend({ action: 'kb_delete', kb_id: kbId });
+}
+
 // ====== Overview (数据概览) ======
 function loadOverview() {
   if (ws && ws.readyState === 1) {
-    wsSend({ action: 'db_status' });
+    wsSend({ action: 'db_status', kb_id: 'all' });
     wsSend({ action: 'recall_stats' });
     wsSend({ action: 'thread_status' });
   }
@@ -1116,21 +1487,25 @@ function renderDbStatus(data) {
   if (!data) return;
   const diskMB = data.disk_usage_mb || 0;
   const diskStr = diskMB >= 1024 ? (diskMB/1024).toFixed(2)+' GB' : diskMB.toFixed(2)+' MB';
+  const kbLabel = data.kb_id === 'all' ? '所有知识库' : escHtml(data.kb_id || '');
   el.innerHTML = `
-    <div>📂 数据路径: <code>${escHtml(data.rag_path||'')}</code></div>
+    <div>📂 数据路径: <code>${escHtml(data.rag_path||'')}</code> (${kbLabel})</div>
     <div>📦 总分片数: <b>${data.total_shards||0}</b></div>
     <div>📝 总条目数: <b>${data.total_entries||0}</b></div>
     <div>💿 磁盘占用: <b style="color:var(--cyan)">${diskStr}</b></div>
   `;
-  // Update status bar disk
+  // Update status bar
   document.getElementById('stDisk').textContent = diskStr;
+  document.getElementById('stShards').textContent = data.total_shards || 0;
+  document.getElementById('stEntries').textContent = data.total_entries || 0;
   // Render shard list
   const shardEl = document.getElementById('overviewShardList');
   if (data.shards && data.shards.length) {
     shardEl.innerHTML = data.shards.map(s => {
       const ro = s.is_readonly ? '<span class="badge badge-red">只读</span>' : '<span class="badge badge-green">可写</span>';
+      const kbTag = data.kb_id === 'all' ? `<span class="badge badge-blue" style="margin-right:6px;">${escHtml(s.kb_name || s.kb_id || '')}</span>` : '';
       return `<div class="env-row">
-        <div class="env-label"><div class="name">${escHtml(s.id)}</div><div class="desc">创建: ${escHtml(s.created_at||'')} | 更新: ${escHtml(s.updated_at||'')}</div></div>
+        <div class="env-label"><div class="name">${kbTag}${escHtml(s.id)}</div><div class="desc">创建: ${escHtml(s.created_at||'')} | 更新: ${escHtml(s.updated_at||'')}</div></div>
         <div class="env-value" style="text-align:right;"><b>${s.entry_count}</b> 条 ${ro}</div>
       </div>`;
     }).join('');
