@@ -160,12 +160,20 @@ namespace RagSystem.KB
         /// <summary>
         /// 创建新知识库
         /// </summary>
-        public KBInfo? CreateKnowledgeBase(string name, string? description = null)
+        /// <param name="name">显示名称</param>
+        /// <param name="description">描述</param>
+        /// <param name="id">自定义知识库 ID（可选，默认由 name 生成）</param>
+        public KBInfo? CreateKnowledgeBase(string name, string? description = null, string? id = null)
         {
             if (string.IsNullOrWhiteSpace(name))
                 return null;
 
-            string kbId = GenerateKbId(name);
+            string kbId = !string.IsNullOrWhiteSpace(id)
+                ? GenerateKbId(id)
+                : GenerateKbId(name);
+
+            if (string.IsNullOrWhiteSpace(kbId) || kbId == "default")
+                return null;
 
             lock (_lock)
             {
@@ -201,7 +209,7 @@ namespace RagSystem.KB
                 SaveMeta();
 
                 var shardManager = GetShardManager(kbId);
-                shardManager.Initialize();
+                shardManager?.Initialize();
 
                 CuteLog.WriteLine($"[KB] 创建知识库: {name} (id={kbId})");
                 return kbInfo;
@@ -239,7 +247,8 @@ namespace RagSystem.KB
 
             lock (_lock)
             {
-                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (_meta?.KnowledgeBases == null) return false;
+                var kb = _meta.KnowledgeBases.FirstOrDefault(k => k.Id == kbId);
                 if (kb == null) return false;
 
                 _meta.KnowledgeBases.Remove(kb);
@@ -269,14 +278,29 @@ namespace RagSystem.KB
         #region 实例获取
 
         /// <summary>
-        /// 获取指定知识库的分片管理器（延迟初始化）
+        /// 判断知识库是否存在（default 始终存在）
         /// </summary>
-        public ShardManager GetShardManager(string kbId)
+        public bool KnowledgeBaseExists(string kbId)
+        {
+            if (kbId == "default") return true;
+            lock (_lock)
+            {
+                return _meta?.KnowledgeBases?.Any(k => k.Id == kbId) == true;
+            }
+        }
+
+        /// <summary>
+        /// 获取指定知识库的分片管理器（不存在时返回 null）
+        /// </summary>
+        public ShardManager? GetShardManager(string kbId)
         {
             lock (_lock)
             {
                 if (_shardManagers.TryGetValue(kbId, out var mgr))
                     return mgr;
+
+                if (kbId != "default" && !KnowledgeBaseExists(kbId))
+                    return null;
 
                 string kbDir = GetKBRoot(kbId);
                 mgr = new ShardManager(kbDir);
@@ -287,14 +311,17 @@ namespace RagSystem.KB
         }
 
         /// <summary>
-        /// 获取指定知识库的缓存管理器（延迟初始化）
+        /// 获取指定知识库的缓存管理器（不存在时返回 null）
         /// </summary>
-        public QueryCacheManager GetCacheManager(string kbId)
+        public QueryCacheManager? GetCacheManager(string kbId)
         {
             lock (_lock)
             {
                 if (_cacheManagers.TryGetValue(kbId, out var mgr))
                     return mgr;
+
+                if (kbId != "default" && !KnowledgeBaseExists(kbId))
+                    return null;
 
                 string cacheDir = Path.Combine(GetKBRoot(kbId), "cache");
                 mgr = new QueryCacheManager(cacheDir);

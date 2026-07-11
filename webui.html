@@ -311,12 +311,12 @@ textarea.inp { resize: vertical; min-height: 80px; }
           <h3><span class="dot" style="background:var(--green)"></span>创建知识库</h3>
           <div class="row">
             <div class="form-group" style="flex:1;">
-              <label class="field-label">库名 (ID)</label>
-              <input class="inp" id="newKbId" placeholder="如：my_knowledge_base" />
+              <label class="field-label">知识库 ID <span style="color:var(--red)">*</span></label>
+              <input class="inp" id="newKbId" placeholder="如：long_memory" />
             </div>
             <div class="form-group" style="flex:2;">
-              <label class="field-label">显示名称</label>
-              <input class="inp" id="newKbName" placeholder="如：我的知识库" />
+              <label class="field-label">显示名称（可中文）</label>
+              <input class="inp" id="newKbName" placeholder="如：长记忆保存库" />
             </div>
           </div>
           <div class="form-group">
@@ -425,7 +425,9 @@ textarea.inp { resize: vertical; min-height: 80px; }
               <input type="checkbox" id="recallDeep" /> 深度召回
             </label>
             <span style="font-size:11px;color:var(--text-dim);opacity:0.7;">深度模式自动禁用缓存</span>
-            <button class="btn btn-blue" onclick="submitRecall()" style="margin-left:auto;">🔍 检索</button>
+            <button class="btn btn-blue" onclick="submitRecall()" style="margin-left:auto;">🔍 向量检索</button>
+            <button class="btn btn-green" onclick="submitKeywordSearch()">🔑 关键词检索</button>
+            <button class="btn btn-ghost btn-sm" onclick="extractKeywordsOnly()">📝 仅提取关键词</button>
           </div>
         </div>
         <div class="card" id="recallResultsCard" style="display:none;">
@@ -789,6 +791,9 @@ function handleWsMessage(msg) {
   if (action === 'recall' && type === 'response' && data.results) {
     showRecallResults(data.results);
   }
+  if (action === 'keyword_search' && type === 'response') {
+    showKeywordSearchResults(data);
+  }
   if (action === 'ingest' && type === 'response') {
     showToast(message, 'success');
   }
@@ -909,8 +914,10 @@ function submitIngestText() {
   const kbId = document.getElementById('ingestKbId').value || 'default';
   const tagsStr = document.getElementById('ingestTags').value.trim();
   const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(t => t) : null;
-  addLog('info', `正在入库文本 (${text.length} 字符, 库=${kbId})...`);
-  wsSend({ action: 'ingest', text, source, category, kb_id: kbId, tags });
+  const chunkSize = parseInt(document.getElementById('ingestChunkSize').value) || 500;
+  const chunkOverlap = parseInt(document.getElementById('ingestChunkOverlap').value) || 50;
+  addLog('info', `正在入库文本 (${text.length} 字符, 库=${kbId}, chunk_size=${chunkSize})...`);
+  wsSend({ action: 'ingest', text, source, category, kb_id: kbId, tags, chunk_size: chunkSize, chunk_overlap: chunkOverlap });
 }
 
 function submitIngestFiles() {
@@ -919,13 +926,15 @@ function submitIngestFiles() {
   const kbId = document.getElementById('ingestKbId').value || 'default';
   const tagsStr = document.getElementById('ingestTags').value.trim();
   const tags = tagsStr ? tagsStr.split(',').map(t => t.trim()).filter(t => t) : null;
+  const chunkSize = parseInt(document.getElementById('ingestChunkSize').value) || 500;
+  const chunkOverlap = parseInt(document.getElementById('ingestChunkOverlap').value) || 50;
   let processed = 0;
   selectedFiles.forEach(f => {
     const reader = new FileReader();
     reader.onload = () => {
       const text = reader.result;
-      addLog('info', `正在入库: ${f.name} (${formatSize(f.size)}, 库=${kbId})`);
-      wsSend({ action: 'ingest', text, source: source + ':' + f.name, kb_id: kbId, tags });
+      addLog('info', `正在入库: ${f.name} (${formatSize(f.size)}, 库=${kbId}, chunk_size=${chunkSize})`);
+      wsSend({ action: 'ingest', text, source: source + ':' + f.name, kb_id: kbId, tags, chunk_size: chunkSize, chunk_overlap: chunkOverlap });
       processed++;
       if (processed >= selectedFiles.length) { selectedFiles = []; renderFileList(); }
     };
@@ -967,6 +976,67 @@ function submitRecall() {
   if (timeFrom) params.time_from = new Date(timeFrom).toISOString();
   if (timeTo) params.time_to = new Date(timeTo).toISOString();
   wsSend(params);
+}
+
+function submitKeywordSearch() {
+  const query = document.getElementById('recallQuery').value.trim();
+  if (!query) { showToast('请输入查询内容', 'warn'); return; }
+  const kbId = document.getElementById('recallKbId').value || 'default';
+  addLog('info', `关键词检索: ${query.substring(0,50)}... (库=${kbId})`);
+  wsSend({
+    action: 'keyword_search',
+    query,
+    kb_id: kbId,
+    top_k: parseInt(document.getElementById('recallTopK').value) || 5,
+    min_score: 0,
+    rerank: document.getElementById('recallRerank').checked
+  });
+}
+
+function extractKeywordsOnly() {
+  const query = document.getElementById('recallQuery').value.trim();
+  if (!query) { showToast('请输入查询内容', 'warn'); return; }
+  wsSend({ action: 'keyword_search', query, extract_only: true });
+}
+
+function showKeywordSearchResults(data) {
+  const card = document.getElementById('recallResultsCard');
+  card.style.display = 'block';
+  const el = document.getElementById('recallResults');
+  document.getElementById('recallCount').textContent = (data.total || 0) + ' 条结果';
+
+  let keywordsHtml = '';
+  if (data.keywords && data.keywords.length > 0) {
+    keywordsHtml = '<div style="margin-bottom:12px;padding:8px 12px;background:rgba(64,196,255,0.1);border-radius:8px;">' +
+      '<span style="font-size:12px;color:var(--text-dim);">提取关键词：</span>' +
+      data.keywords.map(k => `<span style="background:rgba(64,196,255,0.2);color:var(--cyan);padding:2px 8px;border-radius:10px;font-size:12px;margin:2px;">${escHtml(k)}</span>`).join('') +
+      '</div>';
+  }
+
+  const results = data.results || [];
+  if (!results.length) {
+    el.innerHTML = keywordsHtml + '<div class="empty-state"><p>未找到相关结果</p></div>';
+    return;
+  }
+
+  el.innerHTML = keywordsHtml + results.map((r,i) => {
+    const score = r.rerank_score || r.score || 0;
+    const scoreColor = score >= 0.7 ? 'var(--green)' : score >= 0.4 ? 'var(--yellow)' : 'var(--red)';
+    const matchedKw = (r.matched_keywords || []).map(k =>
+      `<span style="background:rgba(255,200,64,0.15);color:var(--yellow);padding:2px 6px;border-radius:8px;font-size:11px;">${escHtml(k)}</span>`
+    ).join('');
+    return `<div class="result-card">
+      <div class="result-meta">
+        <span class="score" style="color:${scoreColor}">● ${(score*100).toFixed(1)}%</span>
+        ${r.fts_score !== undefined ? '<span>FTS: '+(r.fts_score*100).toFixed(1)+'%</span>' : ''}
+        <span>命中 ${r.keyword_count || 0} 个关键词</span>
+        ${r.shard_id ? '<span>分片: '+escHtml(r.shard_id).substring(0,20)+'</span>' : ''}
+        <span>#${i+1}</span>
+      </div>
+      <div class="result-text">${escHtml(r.text||'')}</div>
+      ${matchedKw ? '<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">'+matchedKw+'</div>' : ''}
+    </div>`;
+  }).join('');
 }
 
 function showRecallResults(results) {
@@ -1250,6 +1320,9 @@ async function loadEnvConfig() {
       document.getElementById('alistStorage').value = s.alist_backup_storage_name || '';
       document.getElementById('alistPath').value = s.alist_backup_remote_path || '';
       document.getElementById('alistInterval').value = s.alist_backup_interval_hours || 24;
+      // 同步入库页面的分块参数默认值（用户未修改时跟随全局配置）
+      if (s.chunk_size !== undefined) document.getElementById('ingestChunkSize').value = s.chunk_size;
+      if (s.chunk_overlap !== undefined) document.getElementById('ingestChunkOverlap').value = s.chunk_overlap;
     }
   } catch(e) { showToast('加载配置失败', 'error'); }
 }
@@ -1463,8 +1536,8 @@ function createKnowledgeBase() {
   const id = document.getElementById('newKbId').value.trim();
   const name = document.getElementById('newKbName').value.trim();
   const desc = document.getElementById('newKbDesc').value.trim();
-  if (!id) { showToast('请输入库名 (ID)', 'warn'); return; }
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) { showToast('库名只能包含字母、数字、下划线和连字符', 'warn'); return; }
+  if (!id) { showToast('请输入知识库 ID', 'warn'); return; }
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) { showToast('ID 只能包含字母、数字、下划线和连字符', 'warn'); return; }
   wsSend({ action: 'kb_create', kb_id: id, name: name || id, description: desc });
 }
 

@@ -17,6 +17,7 @@ using RagSystem.Threading;
 using RagSystem.Unstructured;
 using RagSystem.Backup;
 using RagSystem.KB;
+using RagSystem.Search;
 
 
 namespace rag库
@@ -525,6 +526,12 @@ namespace rag库
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
 
+                // 可选：分块参数（未传入时后端使用环境变量配置）
+                int chunkSize = request.Data?.TryGetProperty("chunk_size", out var cs) == true
+                    ? cs.GetInt32() : 0;
+                int chunkOverlap = request.Data?.TryGetProperty("chunk_overlap", out var co) == true
+                    ? co.GetInt32() : 0;
+
                 // 标签参数
                 List<string>? tags = null;
                 var tagsElement = request.Data?.TryGetProperty("tags", out var te) == true ? te : (System.Text.Json.JsonElement?)null;
@@ -549,12 +556,12 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] ingest: 文本入库 (kb={kbId}, 长度={text.Length}, 来源={source}, tags={tags?.Count ?? 0})");
+                Console.WriteLine($"[Action] ingest: 文本入库 (kb={kbId}, 长度={text.Length}, 来源={source}, tags={tags?.Count ?? 0}, chunk_size={chunkSize}, chunk_overlap={chunkOverlap})");
                 await client.SendProgressAsync("ingest", $"开始入库，文本长度: {text.Length}");
 
                 try
                 {
-                    var result = await IngestService.Instance.IngestWithChunksAsync(text, source, tags, kbId, client);
+                    var result = await IngestService.Instance.IngestWithChunksAsync(text, source, tags, kbId, client, chunkSize, chunkOverlap);
 
                     return new WsResponse
                     {
@@ -731,6 +738,8 @@ namespace rag库
                         try
                         {
                             var kbMgr = KnowledgeBaseManager.Instance.GetShardManager(kbItem.Id);
+                            if (kbMgr == null) continue;
+
                             var kbMaster = kbMgr.GetMasterIndex();
                             var kbFtsStats = kbMgr.GetFTSStats();
                             long kbDiskUsage = GetDirectorySize(kbMgr.GetRagRootPath());
@@ -782,6 +791,11 @@ namespace rag库
                 }
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
                 var master = shardMgr.GetMasterIndex();
                 var ftsStats = shardMgr.GetFTSStats();
                 long diskUsage = GetDirectorySize(shardMgr.GetRagRootPath());
@@ -823,6 +837,11 @@ namespace rag库
                 Console.WriteLine($"[Action] db_index: 获取主索引 (kb={kbId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
                 var master = shardMgr.GetMasterIndex();
 
                 return new WsResponse
@@ -864,6 +883,11 @@ namespace rag库
                 Console.WriteLine($"[Action] db_delete: 软删除 (kb={kbId}, 分片={shardId}, 条目={entryId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
                 bool ok = shardMgr.SoftDelete(shardId, entryId);
 
                 return new WsResponse
@@ -884,6 +908,10 @@ namespace rag库
                 await client.SendProgressAsync("db_rebuild", "正在重建分片索引...");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
 
                 if (string.IsNullOrWhiteSpace(shardId))
                 {
@@ -921,6 +949,8 @@ namespace rag库
                     ? si.GetString() ?? "" : "";
                 var entryId = request.Data?.TryGetProperty("entry_id", out var ei) == true
                     ? ei.GetString() ?? "" : "";
+                string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
+                    ? kb.GetString() ?? "default" : "default";
 
                 if (string.IsNullOrWhiteSpace(shardId) || string.IsNullOrWhiteSpace(entryId))
                 {
@@ -931,10 +961,16 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] db_read: 流式读取 (分片={shardId}, 条目={entryId})");
+                Console.WriteLine($"[Action] db_read: 流式读取 (kb={kbId}, 分片={shardId}, 条目={entryId})");
 
-                var vector = ShardManager.Instance.ReadVector(shardId, entryId);
-                var text = ShardManager.Instance.ReadSourceText(shardId, entryId);
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
+                var vector = shardMgr.ReadVector(shardId, entryId);
+                var text = shardMgr.ReadSourceText(shardId, entryId);
 
                 if (vector == null || text == null)
                 {
@@ -1361,6 +1397,10 @@ namespace rag库
                 try
                 {
                     var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                    if (shardMgr == null)
+                    {
+                        return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                    }
 
                     // Step 1: 文本向量化
                     await client.SendProgressAsync("recall", "Step 1/3: 正在生成查询向量...");
@@ -1502,6 +1542,185 @@ namespace rag库
                 }
             });
 
+            // keyword_search: 关键词查询（提取关键词后用 FTS 检索，不走向量）
+            WsServer.Instance.Router.Register("keyword_search", async (request, client) =>
+            {
+                var query = request.Data?.TryGetProperty("query", out var q) == true
+                    ? q.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    return new WsResponse { Type = "error", Message = "缺少 query 参数" };
+                }
+
+                string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
+                    ? kb.GetString() ?? "default" : "default";
+
+                int topK = request.Data?.TryGetProperty("top_k", out var tk) == true
+                    ? tk.GetInt32() : ConfigManager.Instance.Config.Service.RecallTopK;
+
+                double minScore = request.Data?.TryGetProperty("min_score", out var ms) == true
+                    ? ms.GetDouble() : 0.0;
+
+                bool useRerank = request.Data?.TryGetProperty("rerank", out var rr) == true
+                    ? rr.GetBoolean() : false;
+
+                bool extractOnly = request.Data?.TryGetProperty("extract_only", out var eo) == true
+                    ? eo.GetBoolean() : false;
+
+                Console.WriteLine($"[Action] keyword_search: 关键词查询 (kb={kbId}, query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK})");
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+
+                try
+                {
+                    var keywords = KeywordExtractor.Extract(query);
+                    await client.SendProgressAsync("keyword_search",
+                        $"提取到 {keywords.Count} 个关键词: {string.Join(", ", keywords.Take(10))}");
+
+                    if (extractOnly)
+                    {
+                        sw.Stop();
+                        return new WsResponse
+                        {
+                            Type = "response",
+                            Message = $"提取到 {keywords.Count} 个关键词",
+                            Data = new
+                            {
+                                query = query,
+                                keywords = keywords,
+                                elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                            }
+                        };
+                    }
+
+                    var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                    if (shardMgr == null)
+                    {
+                        return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                    }
+
+                    if (keywords.Count == 0)
+                    {
+                        sw.Stop();
+                        return new WsResponse
+                        {
+                            Type = "response",
+                            Message = "未提取到关键词",
+                            Data = new
+                            {
+                                query = query,
+                                keywords = Array.Empty<string>(),
+                                results = Array.Empty<object>(),
+                                total = 0,
+                                elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
+                            }
+                        };
+                    }
+
+                    // 用每个关键词分别 FTS 检索，合并去重
+                    var docScores = new Dictionary<string, double>();
+                    var docMatchedKeywords = new Dictionary<string, List<string>>();
+                    var docTextCache = new Dictionary<string, string>();
+                    var docShardCache = new Dictionary<string, string>();
+
+                    foreach (var kw in keywords)
+                    {
+                        await client.SendProgressAsync("keyword_search", $"正在检索关键词: {kw}...");
+                        var ftsResults = shardMgr.SearchFTS(kw, topK * 2);
+
+                        foreach (var fr in ftsResults)
+                        {
+                            if (!docScores.ContainsKey(fr.Id))
+                            {
+                                docScores[fr.Id] = 0;
+                                docMatchedKeywords[fr.Id] = new List<string>();
+                                docTextCache[fr.Id] = fr.Text;
+                                docShardCache[fr.Id] = fr.ShardId;
+                            }
+                            docScores[fr.Id] += fr.Score;
+                            if (!docMatchedKeywords[fr.Id].Contains(kw))
+                                docMatchedKeywords[fr.Id].Add(kw);
+                        }
+                    }
+
+                    var rankedResults = docScores
+                        .Where(kv => kv.Value >= minScore)
+                        .OrderByDescending(kv => kv.Value)
+                        .Take(topK)
+                        .ToList();
+
+                    List<object> finalResults;
+
+                    if (useRerank && rankedResults.Count > 1)
+                    {
+                        await client.SendProgressAsync("keyword_search",
+                            $"重排序 {rankedResults.Count} 条候选...");
+                        var documents = rankedResults
+                            .Select(kv => docTextCache[kv.Key])
+                            .ToList();
+
+                        var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
+
+                        finalResults = rerankResults.Select(rr =>
+                        {
+                            var docId = rankedResults[rr.Index].Key;
+                            return (object)new
+                            {
+                                id = docId,
+                                text = docTextCache[docId],
+                                fts_score = Math.Round(rankedResults[rr.Index].Value, 4),
+                                rerank_score = Math.Round(rr.Score, 4),
+                                matched_keywords = docMatchedKeywords[docId],
+                                keyword_count = docMatchedKeywords[docId].Count,
+                                shard_id = docShardCache[docId],
+                                text_length = docTextCache[docId].Length
+                            };
+                        }).ToList();
+                    }
+                    else
+                    {
+                        finalResults = rankedResults.Select(kv => (object)new
+                        {
+                            id = kv.Key,
+                            text = docTextCache[kv.Key],
+                            score = Math.Round(kv.Value, 4),
+                            matched_keywords = docMatchedKeywords[kv.Key],
+                            keyword_count = docMatchedKeywords[kv.Key].Count,
+                            shard_id = docShardCache[kv.Key],
+                            text_length = docTextCache[kv.Key].Length
+                        }).ToList();
+                    }
+
+                    sw.Stop();
+
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = $"关键词查询完成: {finalResults.Count} 条结果, 耗时 {sw.Elapsed.TotalMilliseconds:F0}ms",
+                        Data = new
+                        {
+                            query = query,
+                            kb_id = kbId,
+                            keywords = keywords,
+                            results = finalResults,
+                            total = finalResults.Count,
+                            elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
+                            reranked = useRerank
+                        }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"关键词查询失败: {ex.Message}"
+                    };
+                }
+            });
+
             // recall_direct: 直接向量检索（调试用，跳过 embedding 和 rerank）
             WsServer.Instance.Router.Register("recall_direct", async (request, client) =>
             {
@@ -1520,6 +1739,10 @@ namespace rag库
                 }
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
 
                 // 从分片中随机取一条向量作为查询（用于调试）
                 var candidates = shardMgr.GetShardCandidates(shardId);
@@ -1572,15 +1795,24 @@ namespace rag库
             // recall_stats: 召回模块统计信息
             WsServer.Instance.Router.Register("recall_stats", async (request, client) =>
             {
-                Console.WriteLine("[Action] recall_stats: 获取召回统计");
+                string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
+                    ? kb.GetString() ?? "default" : "default";
 
-                var masterIndex = ShardManager.Instance.GetMasterIndex();
+                Console.WriteLine($"[Action] recall_stats: 获取召回统计 (kb={kbId})");
+
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
+                var masterIndex = shardMgr.GetMasterIndex();
                 int totalVectors = 0;
                 var shardStats = new List<object>();
 
                 foreach (var shard in masterIndex.Shards)
                 {
-                    var candidates = ShardManager.Instance.GetShardCandidates(shard.Id);
+                    var candidates = shardMgr.GetShardCandidates(shard.Id);
                     totalVectors += candidates.Count;
 
                     int vectorDim = candidates.Count > 0 ? candidates[0].Vector.Length : 0;
@@ -1603,6 +1835,7 @@ namespace rag库
                     Message = $"统计: {totalVectors} 个向量, {masterIndex.Shards.Count} 个分片",
                     Data = new
                     {
+                        kb_id = kbId,
                         total_vectors = totalVectors,
                         total_shards = masterIndex.Shards.Count,
                         simd_support = VectorIndex.SupportsAvx2 ? "AVX2" :
@@ -1849,10 +2082,19 @@ namespace rag库
             // backup_status: 获取备份状态
             WsServer.Instance.Router.Register("backup_status", async (request, client) =>
             {
-                Console.WriteLine("[Action] backup_status: 获取备份状态");
+                string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
+                    ? kb.GetString() ?? "default" : "default";
+
+                Console.WriteLine($"[Action] backup_status: 获取备份状态 (kb={kbId})");
 
                 var config = ConfigManager.Instance.Config.Service;
-                var ragRoot = ShardManager.Instance.GetRagRootPath();
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
+                var ragRoot = shardMgr.GetRagRootPath();
                 var statePath = Path.Combine(ragRoot, ".backup_state.json");
 
                 BackupState? state = null;
@@ -1872,6 +2114,7 @@ namespace rag库
                     Message = "备份状态已获取",
                     Data = new
                     {
+                        kb_id = kbId,
                         alist_api_url = config.AlistApiUrl,
                         alist_backup_storage_name = config.AlistBackupStorageName,
                         alist_backup_remote_path = config.AlistBackupRemotePath,
@@ -2115,6 +2358,23 @@ namespace rag库
                     try
                     {
                         var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kb.Id);
+                        if (shardMgr == null)
+                        {
+                            return new
+                            {
+                                id = kb.Id,
+                                name = kb.Name,
+                                description = kb.Description,
+                                created_at = kb.CreatedAt,
+                                updated_at = kb.UpdatedAt,
+                                is_default = kb.IsDefault,
+                                entry_count = 0,
+                                shard_count = 0,
+                                fts_docs = 0,
+                                fts_terms = 0
+                            };
+                        }
+
                         var master = shardMgr.GetMasterIndex();
                         var ftsStats = shardMgr.GetFTSStats();
                         return new
@@ -2160,6 +2420,8 @@ namespace rag库
 
             WsServer.Instance.Router.Register("kb_create", async (request, client) =>
             {
+                var kbId = request.Data?.TryGetProperty("kb_id", out var ki) == true
+                    ? ki.GetString() ?? "" : "";
                 var name = request.Data?.TryGetProperty("name", out var n) == true
                     ? n.GetString() ?? "" : "";
                 var description = request.Data?.TryGetProperty("description", out var d) == true
@@ -2170,10 +2432,11 @@ namespace rag库
                     return new WsResponse { Type = "error", Message = "缺少 name 参数" };
                 }
 
-                var kb = KnowledgeBaseManager.Instance.CreateKnowledgeBase(name, description);
+                var kb = KnowledgeBaseManager.Instance.CreateKnowledgeBase(name, description,
+                    string.IsNullOrWhiteSpace(kbId) ? null : kbId);
                 if (kb == null)
                 {
-                    return new WsResponse { Type = "error", Message = "创建知识库失败，可能名称已存在" };
+                    return new WsResponse { Type = "error", Message = "创建知识库失败，可能 ID 已存在或无效" };
                 }
 
                 return new WsResponse
@@ -2244,6 +2507,11 @@ namespace rag库
                 try
                 {
                     var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                    if (shardMgr == null)
+                    {
+                        return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                    }
+
                     var master = shardMgr.GetMasterIndex();
                     var ftsStats = shardMgr.GetFTSStats();
 

@@ -38,7 +38,7 @@ namespace RagSystem.Backup
 
         private AlistBackupManager()
         {
-            var ragRoot = ShardManager.Instance.GetRagRootPath();
+            var ragRoot = KnowledgeBaseManager.Instance.GetShardManager("default")?.GetRagRootPath() ?? ".";
             _backupStatePath = Path.Combine(ragRoot, ".backup_state.json");
 
             _httpClient = new HttpClient
@@ -58,7 +58,14 @@ namespace RagSystem.Backup
             try
             {
                 var config = ConfigManager.Instance.Config.Service;
-                var ragRoot = ShardManager.Instance.GetRagRootPath();
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager("default");
+                if (shardMgr == null)
+                {
+                    result.Success = false;
+                    result.Message = "默认知识库不存在";
+                    return result;
+                }
+                var ragRoot = shardMgr.GetRagRootPath();
 
                 Console.WriteLine($"[AlistBackup] 开始备份，存储名: {config.AlistBackupStorageName}");
 
@@ -242,7 +249,14 @@ namespace RagSystem.Backup
 
             try
             {
-                var ragRoot = ShardManager.Instance.GetRagRootPath();
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager("default");
+                if (shardMgr == null)
+                {
+                    result.Success = false;
+                    result.Message = "默认知识库不存在";
+                    return result;
+                }
+                var ragRoot = shardMgr.GetRagRootPath();
                 var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
                 Console.WriteLine($"[AlistBackup] 开始恢复: {remotePath}");
@@ -278,7 +292,7 @@ namespace RagSystem.Backup
                 Console.WriteLine($"[AlistBackup] 已解压到: {ragRoot}");
 
                 // 6. 重新初始化分片管理器
-                ShardManager.Instance.Initialize();
+                shardMgr.Initialize();
                 Console.WriteLine("[AlistBackup] 已重新初始化分片管理器");
 
                 // 7. 清理临时文件和备份
@@ -354,8 +368,21 @@ namespace RagSystem.Backup
 
             try
             {
+                if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                {
+                    result.Success = false;
+                    result.Message = $"知识库不存在: {kbId}";
+                    return result;
+                }
+
                 var config = ConfigManager.Instance.Config.Service;
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    result.Success = false;
+                    result.Message = $"知识库不存在: {kbId}";
+                    return result;
+                }
                 var kbRoot = shardMgr.GetRagRootPath();
 
                 Console.WriteLine($"[AlistBackup] 开始备份知识库: {kbId}，存储名: {config.AlistBackupStorageName}");
@@ -496,7 +523,20 @@ namespace RagSystem.Backup
 
             try
             {
+                if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                {
+                    result.Success = false;
+                    result.Message = $"知识库不存在: {kbId}";
+                    return result;
+                }
+
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    result.Success = false;
+                    result.Message = $"知识库不存在: {kbId}";
+                    return result;
+                }
                 var kbRoot = shardMgr.GetRagRootPath();
                 var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_kb_{kbId}_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
@@ -747,7 +787,20 @@ namespace RagSystem.Backup
                         continue;
                     }
 
+                    if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                    {
+                        Console.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
+                        result.Results[kbId] = new RestoreResult { Success = false, Message = "知识库不存在" };
+                        continue;
+                    }
+
                     var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                    if (shardMgr == null)
+                    {
+                        Console.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
+                        result.Results[kbId] = new RestoreResult { Success = false, Message = "知识库不存在" };
+                        continue;
+                    }
                     var kbRoot = shardMgr.GetRagRootPath();
 
                     // 备份当前知识库
@@ -827,6 +880,8 @@ namespace RagSystem.Backup
                     foreach (var kb in kbs)
                     {
                         var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kb.Id);
+                        if (shardMgr == null) continue;
+
                         var kbRoot = shardMgr.GetRagRootPath();
 
                         if (!Directory.Exists(kbRoot)) continue;
@@ -1316,7 +1371,9 @@ namespace RagSystem.Backup
         {
             try
             {
-                var kbRoot = KnowledgeBaseManager.Instance.GetShardManager(kbId).GetRagRootPath();
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null) return new BackupState();
+                var kbRoot = shardMgr.GetRagRootPath();
                 var statePath = Path.Combine(kbRoot, ".backup_state.json");
                 
                 if (File.Exists(statePath))
@@ -1339,7 +1396,9 @@ namespace RagSystem.Backup
         {
             try
             {
-                var kbRoot = KnowledgeBaseManager.Instance.GetShardManager(kbId).GetRagRootPath();
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null) return;
+                var kbRoot = shardMgr.GetRagRootPath();
                 var statePath = Path.Combine(kbRoot, ".backup_state.json");
                 var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
                 File.WriteAllText(statePath, json);

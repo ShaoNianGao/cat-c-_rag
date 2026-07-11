@@ -21,11 +21,13 @@
 
 为何构建此项目？解决 Python 库可能的版本问题，并且由于在使用 astrbot 构建知识库时导致出现的一些问题.....所以本人萌发出构建此库，快速上手，增量备份的方式。
 
-**目前版本：1.2.0** 稳定版本，
+**目前版本：1.2.1** 稳定版本，
 1.支持多知识库
 2.多知识库备份，独立回滚
 3.入库数据可打标签，通过标签查询
-4.增加fts加速查询
+4.fts加速查询
+5.关键词检索（聊天式输入提取关键词，FTS倒排索引召回）
+6.入库分块参数可WebUI动态配置
 预计后面开发项：
 1.支持本地备份，多样云备份接口
 2.为数据增加查找权限
@@ -46,15 +48,16 @@
 | 模块 | 文件 | 职责 |
 |---|---|---|
 | **WebSocket 服务** | `RagSystem.Ws.cs` | 核心通信层。HTTP 静态文件服务 + WebSocket 长连接，路由分发 action 到各 handler，内置认证系统（SHA256 + JWT Token） |
-| **配置管理** | `RagSystem.Config.cs` | 管理 `config.json`，包含模型配置（嵌入/重排序 API 地址、密钥、模型名称）、服务配置（端口、分片阈值、召回参数）、WebUI 配置、Alist 备份配置。支持热更新、字段完整性校验 |
-| **分片管理（AB 库）** | `RagSystem.Shard.cs` | A 库（OffsetIndex JSON）管理文本元数据与偏移量索引，B 库（VectorData 二进制）管理 float32 向量存储。自动分片（超过阈值创建新分片），向量按需加载/卸载内存，支持增量写入与原子操作 |
+| **配置管理** | `RagSystem.Config.cs` | 管理 `config.json`，包含模型配置（嵌入/重排序 API 地址、密钥、模型名称）、服务配置（端口、分片阈值、召回参数、分块参数）、WebUI 配置、Alist 备份配置。支持热更新、字段完整性校验、关键参数同步至内置环境变量供全模块共享 |
+| **分片管理（AB 库）** | `RagSystem.Shard.cs` | A 库（OffsetIndex JSON）管理文本元数据与偏移量索引，B 库（VectorData 二进制）管理 float32 向量存储。自动分片（超过阈值创建新分片），向量按需加载/卸载内存，支持增量写入与原子操作。每个知识库独立分片与缓存 |
 | **向量检索** | `RagSystem.VectorIndex.cs` | 余弦相似度计算，支持 AVX2 SIMD 硬件加速。暴力搜索 + 可选 deep_search 全量扫描模式。向量维度自动检测 |
-| **入库管理** | `RagSystem.Ingest.cs` | 文本分块（可配置 chunk_size / chunk_overlap）、多线程并行嵌入、批量写入 AB 库。支持单条/批量/文件级入库，自动文本审核 |
+| **入库管理** | `RagSystem.Ingest.cs` | 文本分块（chunk_size / chunk_overlap 支持请求级覆盖，未传入时回退环境变量）、多线程并行嵌入、批量写入 AB 库。支持单条/批量/文件级入库，自动文本审核 |
+| **关键词检索** | `RagSystem.KeywordExtractor.cs` | 从聊天式输入中提取关键词：中英文停用词过滤、引号内容识别、按"的/是/有/和/与"切分短语、首尾停用词去除。配合 FTS 倒排索引实现无需向量化的快速召回 |
 | **召回检索** | `RagSystem.Recall.cs` | 完整召回流水线：文本→向量化→向量检索→重排序。支持 LLM 二次筛选（deep_search）、结果缓存（RecallCache）、统计追踪 |
 | **线程管理** | `RagSystem.Thread.cs` | 自定义线程池，支持任务队列、优先级调度、任务取消、并发度动态调整。防止资源耗尽 |
 | **非结构化文件** | `RagSystem.Unstructured.cs` | 解析 PDF、EPUB、DOCX 等非结构化文档，提取纯文本内容用于入库 |
-| **Alist 备份** | `RagSystem.Backup.cs` | 自动增量备份到 Alist 网盘，支持定时备份、备份列表查询、历史回滚恢复、旧备份清理 |
-| **WebUI 前端** | `webui.html` | 单文件 SPA，包含登录认证、仪表盘、知识库管理、配置面板、备份管理、线程监控等完整功能 |
+| **Alist 备份** | `RagSystem.Backup.cs` | 自动增量备份到 Alist 网盘，支持定时备份、备份列表查询、历史回滚恢复、旧备份清理。按知识库独立备份与回滚 |
+| **WebUI 前端** | `webui.html` | 单文件 SPA，包含登录认证、仪表盘、知识库管理、配置面板、备份管理、线程监控等完整功能。入库页面支持动态分块参数，关键词检索一键调用 |
 
 ### 📐 存储逻辑
 
@@ -64,11 +67,18 @@ rag_data/
 │   ├── index.json              # MasterIndex 主索引（记录所有分片信息）
 │   ├── shard_001/              # 分片目录
 │   │   ├── offset_index.json   # A库：文本元数据（uid, text, source, offset...）
-│   │   └── vectors.bin         # B库：float32 向量二进制（按 offset 顺序排列）
+│   │   ├── vectors.bin         # B库：float32 向量二进制（按 offset 顺序排列）
+│   │   └── fts_index/          # FTS 倒排索引（meta.json + postings.bin）
 │   ├── shard_002/
 │   │   ├── offset_index.json
-│   │   └── vectors.bin
+│   │   ├── vectors.bin
+│   │   └── fts_index/
 │   └── recall_cache.json       # 召回缓存（查询结果缓存）
+├── kbs/                        # 用户创建的知识库
+│   └── {kb_id}/                # 每个知识库独立分片与缓存
+│       ├── index.json
+│       └── shard_001/...
+├── knowledge_bases.json        # 知识库注册表（ID、名称、描述、创建时间）
 └── config.json                 # 全局配置
 ```
 
@@ -112,9 +122,15 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[接收查询文本] --> B{缓存命中?}
-    B -->|是| C[直接返回缓存结果]
-    B -->|否| D[调用嵌入 API<br/>向量化查询]
+    A[接收查询文本] --> B{检索模式?}
+    B -->|关键词检索 keyword_search| C1[关键词提取<br/>停用词过滤/短语切分]
+    C1 --> C2[FTS 倒排索引检索]
+    C2 --> C3{启用重排序?}
+    C3 -->|是| H
+    C3 -->|否| K
+    B -->|向量检索 recall| B2{缓存命中?}
+    B2 -->|是| C[直接返回缓存结果]
+    B2 -->|否| D[调用嵌入 API<br/>向量化查询]
     D --> E[加载 B 库向量到内存<br/>按需加载/AVX2加速]
     E --> F[余弦相似度检索<br/>Top-K 暴力搜索]
     F --> G{启用重排序?}
@@ -234,7 +250,7 @@ flowchart TD
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `ingest` | 文本入库（自动分块+嵌入+写入） | `{ "text": "...", "source": "可选", "category": "可选" }` | 入库条数、耗时 |
+| `ingest` | 文本入库（自动分块+嵌入+写入） | `{ "text": "...", "source": "可选", "kb_id": "可选", "tags": [...], "chunk_size": "可选", "chunk_overlap": "可选" }` | 入库条数、耗时 |
 | `ingest_batch` | 批量文本入库 | `{ "items": [{ "text": "...", "source": "..." }] }` | 批量入库结果 |
 | `ingest_single` | 单条原文入库（不分块） | `{ "text": "...", "source": "可选" }` | 入库结果 |
 
@@ -251,9 +267,10 @@ flowchart TD
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `recall` | 完整召回（向量化→检索→重排序→缓存） | `{ "query": "...", "top_k": 5, "rerank": true, "use_cache": true, "deep_search": false }` | `{ "results": [{ "text": "...", "score": 0.95, "source": "..." }], "cache_hit": false }` |
+| `recall` | 完整召回（向量化→检索→重排序→缓存） | `{ "query": "...", "kb_id": "可选", "top_k": 5, "rerank": true, "use_cache": true, "deep_search": false, "tags": [...] }` | `{ "results": [{ "text": "...", "score": 0.95, "rerank_score": 0.98, "source": "..." }], "cache_hit": false }` |
+| `keyword_search` | 关键词检索（聊天文本→提取关键词→FTS倒排索引召回） | `{ "query": "聊天文本", "kb_id": "可选", "top_k": 5, "min_score": 0, "rerank": false, "extract_only": false }` | `{ "keywords": ["关键词1","关键词2"], "results": [{ "text": "...", "score": 2.5, "hit_keywords": ["关键词1"] }] }` |
 | `recall_direct` | 直接召回（跳过 LLM，纯向量检索） | `{ "query": "...", "top_k": 5 }` | 同上 |
-| `recall_stats` | 召回统计信息 | 无 | 缓存命中率、查询次数等 |
+| `recall_stats` | 召回统计信息 | `{ "kb_id": "可选" }` | 缓存命中率、查询次数等 |
 
 #### 💾 数据库管理
 

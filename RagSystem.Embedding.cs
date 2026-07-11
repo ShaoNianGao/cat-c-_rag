@@ -172,7 +172,7 @@ namespace RagSystem.Embedding
                 throw new Exception("阿里云百炼返回的向量为空");
             }
 
-            return result.Output.Embeddings[0].Embedding;
+            return result.Output.Embeddings[0].Embedding!;
         }
     }
 
