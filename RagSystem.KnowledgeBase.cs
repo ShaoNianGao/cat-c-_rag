@@ -340,6 +340,26 @@ namespace RagSystem.KB
             return Path.Combine(_rootDir, "kbs", kbId);
         }
 
+        /// <summary>
+        /// 重新加载指定知识库的实例（清空内存中的 ShardManager/CacheManager 缓存）
+        /// 下次 GetShardManager 时会重新从磁盘加载。
+        /// 用于 zip 上传覆盖后让服务端丢弃旧的内存索引。
+        /// </summary>
+        public bool ReloadKnowledgeBase(string kbId)
+        {
+            lock (_lock)
+            {
+                bool changed = false;
+                if (_shardManagers.Remove(kbId))
+                    changed = true;
+                if (_cacheManagers.Remove(kbId))
+                    changed = true;
+                if (changed)
+                    CuteLog.WriteLine($"[KB] 已清除知识库 {kbId} 的内存缓存，下次访问时重新加载");
+                return changed;
+            }
+        }
+
         #endregion
 
         #region 工具方法

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -91,6 +91,13 @@ namespace RagSystem.Config
 
         [JsonPropertyName("alist_token")]
         public string AlistToken { get; set; } = "";
+
+        // 新增：用户名/密码方式自动获取 Token（优先使用 token，为空时按用户名/密码登录）
+        [JsonPropertyName("alist_username")]
+        public string AlistUsername { get; set; } = "";
+
+        [JsonPropertyName("alist_password")]
+        public string AlistPassword { get; set; } = "";
 
         [JsonPropertyName("alist_backup_storage_name")]
         public string AlistBackupStorageName { get; set; } = "rag_backup";
@@ -295,6 +302,16 @@ namespace RagSystem.Config
                     Config.Service.AlistToken = "";
                     needSave = true;
                 }
+                if (!serviceNode.TryGetProperty("alist_username", out _))
+                {
+                    Config.Service.AlistUsername = "";
+                    needSave = true;
+                }
+                if (!serviceNode.TryGetProperty("alist_password", out _))
+                {
+                    Config.Service.AlistPassword = "";
+                    needSave = true;
+                }
                 if (!serviceNode.TryGetProperty("alist_backup_storage_name", out _))
                 {
                     Config.Service.AlistBackupStorageName = defaultConfig.Service.AlistBackupStorageName;
@@ -425,6 +442,12 @@ namespace RagSystem.Config
                     { Config.Service.AlistApiUrl = v.GetString() ?? Config.Service.AlistApiUrl; updatedCount++; }
                     if (serviceNode.TryGetProperty("alist_token", out v))
                     { Config.Service.AlistToken = v.GetString() ?? Config.Service.AlistToken; updatedCount++; }
+
+                    if (serviceNode.TryGetProperty("alist_username", out v))
+                    { Config.Service.AlistUsername = v.GetString() ?? Config.Service.AlistUsername; updatedCount++; }
+
+                    if (serviceNode.TryGetProperty("alist_password", out v))
+                    { Config.Service.AlistPassword = v.GetString() ?? Config.Service.AlistPassword; updatedCount++; }
                     if (serviceNode.TryGetProperty("alist_backup_storage_name", out v))
                     { Config.Service.AlistBackupStorageName = v.GetString() ?? Config.Service.AlistBackupStorageName; updatedCount++; }
                     if (serviceNode.TryGetProperty("alist_backup_remote_path", out v))
@@ -476,6 +499,8 @@ namespace RagSystem.Config
             // Alist 备份配置
             SetEnv("RAG_ALIST_API_URL", Config.Service.AlistApiUrl);
             SetEnv("RAG_ALIST_TOKEN", Config.Service.AlistToken);
+            SetEnv("RAG_ALIST_USERNAME", Config.Service.AlistUsername);
+            SetEnv("RAG_ALIST_PASSWORD", Config.Service.AlistPassword);
             SetEnv("RAG_ALIST_BACKUP_STORAGE_NAME", Config.Service.AlistBackupStorageName);
             SetEnv("RAG_ALIST_BACKUP_REMOTE_PATH", Config.Service.AlistBackupRemotePath);
             SetEnv("RAG_ALIST_BACKUP_INTERVAL_HOURS", Config.Service.AlistBackupIntervalHours.ToString());

@@ -716,6 +716,95 @@ namespace RagSystem.Shard
         }
 
         /// <summary>
+        /// 按分片并行批量读取所有条目的源文本（多线程加速）
+        /// 
+        /// 适用场景：导出全库文本 / 批量预热等需要一次性读取大量条目文本的场景。
+        /// 
+        /// 性能优化要点：
+        /// 1. 按 ShardId 分组，每分片只读一次 offset.index、只打开一次 data2.bin
+        /// 2. 不同分片之间用 Task.Run 并行（分片 IO 互不干扰）
+        /// 3. 同分片内顺序 seek 读取（共享文件句柄无法并行 seek）
+        /// 4. 通过 SemaphoreSlim 限制并发，避免对机械盘/网络盘造成过载
+        /// </summary>
+        /// <param name="entries">要读取的条目摘要列表（任意顺序，自动按 ShardId 分组）</param>
+        /// <param name="maxShardConcurrency">最大并行分片数（null=自动按 CPU/内存估算，默认 8）</param>
+        /// <returns>EntryId → 文本 的字典</returns>
+        public async Task<Dictionary<string, string>> BatchReadSourceTextByShardsAsync(
+            IEnumerable<KbEntrySummary> entries,
+            int? maxShardConcurrency = null)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var result = new Dictionary<string, string>();
+
+            if (entries == null) return result;
+
+            // 1. 按 ShardId 分组
+            var byShard = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var e in entries)
+            {
+                if (string.IsNullOrEmpty(e?.ShardId) || string.IsNullOrEmpty(e.EntryId))
+                    continue;
+                if (!byShard.TryGetValue(e.ShardId, out var list))
+                {
+                    list = new List<string>();
+                    byShard[e.ShardId] = list;
+                }
+                list.Add(e.EntryId);
+            }
+
+            if (byShard.Count == 0) return result;
+
+            // 2. 决定并发度（默认 min(分片数, CPU核数*2, 8)）
+            int concurrency = maxShardConcurrency ?? Math.Min(
+                byShard.Count,
+                Math.Min(Math.Max(Environment.ProcessorCount * 2, 4), 8));
+            if (concurrency < 1) concurrency = 1;
+
+            CuteLog.WriteLine($"[ShardManager] 并行批量读文本: {byShard.Count} 个分片, 并发={concurrency}, " +
+                $"总条目={byShard.Sum(kv => kv.Value.Count)}");
+
+            // 3. 用 SemaphoreSlim 控制并发，对每个分片启动一个 Task 调用 BatchReadSourceText
+            using var sem = new SemaphoreSlim(concurrency, concurrency);
+            var tasks = new List<Task<KeyValuePair<string, Dictionary<string, string>>>>(byShard.Count);
+
+            foreach (var (shardId, ids) in byShard)
+            {
+                var capturedShard = shardId;
+                var capturedIds = ids;
+                tasks.Add(Task.Run(async () =>
+                {
+                    await sem.WaitAsync();
+                    try
+                    {
+                        var sw1 = System.Diagnostics.Stopwatch.StartNew();
+                        var dict = BatchReadSourceText(capturedShard, capturedIds);
+                        sw1.Stop();
+                        CuteLog.WriteLine($"[ShardManager] 分片 {capturedShard}: 读 {capturedIds.Count} 条 → " +
+                            $"{dict.Count} 条, 耗时 {sw1.ElapsedMilliseconds}ms");
+                        return new KeyValuePair<string, Dictionary<string, string>>(capturedShard, dict);
+                    }
+                    finally
+                    {
+                        sem.Release();
+                    }
+                }));
+            }
+
+            var shardResults = await Task.WhenAll(tasks);
+            foreach (var (_, dict) in shardResults)
+            {
+                foreach (var kv in dict)
+                {
+                    result[kv.Key] = kv.Value;
+                }
+            }
+
+            sw.Stop();
+            CuteLog.WriteLine($"[ShardManager] 并行批量读文本完成: {result.Count} 条, 总耗时 {sw.ElapsedMilliseconds}ms");
+            return result;
+        }
+
+        /// <summary>
         /// 批量读取向量（单次打开 data.bin，按偏移 Seek 读取指定条目）
         /// 用于 FTS 混合检索：先 FTS 选出候选，再按需加载向量计算相似度
         /// 避免全量加载向量，大幅减少 IO
@@ -1123,6 +1212,60 @@ namespace RagSystem.Shard
         {
             string shardPath = Path.Combine(_ragRoot, shardId);
             return LoadOffsetIndexFromPath(shardPath);
+        }
+
+        /// <summary>
+        /// 列出知识库所有未删除条目的元数据（entry_id, shard_id, timestamp, source, category, tags, chunk_index, total_chunks）
+        /// 用于数据浏览页面的分页展示。按 timestamp 降序排序（最新在前）。
+        /// </summary>
+        public List<KbEntrySummary> ListAllEntrySummaries()
+        {
+            var result = new List<KbEntrySummary>();
+            if (_masterIndex == null) return result;
+
+            foreach (var shard in _masterIndex.Shards)
+            {
+                try
+                {
+                    var offsetIndex = LoadOffsetIndexByShardId(shard.Id);
+                    if (offsetIndex?.Entries == null) continue;
+
+                    foreach (var kv in offsetIndex.Entries)
+                    {
+                        var entry = kv.Value;
+                        if (entry.IsDeleted) continue;
+
+                        result.Add(new KbEntrySummary
+                        {
+                            EntryId = kv.Key,
+                            ShardId = shard.Id,
+                            Timestamp = entry.Timestamp,
+                            Hash = entry.Hash,
+                            Source = entry.Metadata?.Source ?? "",
+                            Category = entry.Metadata?.Category ?? "",
+                            Tags = entry.Metadata?.Tags ?? new List<string>(),
+                            ChunkIndex = entry.Metadata?.ChunkIndex ?? 0,
+                            TotalChunks = entry.Metadata?.TotalChunks ?? 0,
+                            TextLength = entry.Data2Length
+                        });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[ShardManager] 列出分片 {shard.Id} 条目失败: {ex.Message}");
+                }
+            }
+
+            // 按 timestamp 降序（最新在前），空值排到最后
+            result.Sort((a, b) =>
+            {
+                if (string.IsNullOrEmpty(a.Timestamp) && string.IsNullOrEmpty(b.Timestamp)) return 0;
+                if (string.IsNullOrEmpty(a.Timestamp)) return 1;
+                if (string.IsNullOrEmpty(b.Timestamp)) return -1;
+                return string.Compare(b.Timestamp, a.Timestamp, StringComparison.Ordinal);
+            });
+
+            return result;
         }
 
         #endregion
@@ -1870,6 +2013,21 @@ namespace RagSystem.Shard
         public int ChunkIndex { get; set; }
         public int TotalChunks { get; set; }
         public string Timestamp { get; set; } = "";
+    }
+
+    /// <summary>知识库条目摘要（数据浏览页用）</summary>
+    public class KbEntrySummary
+    {
+        public string EntryId { get; set; } = "";
+        public string ShardId { get; set; } = "";
+        public string Timestamp { get; set; } = "";
+        public string Hash { get; set; } = "";
+        public string Source { get; set; } = "";
+        public string Category { get; set; } = "";
+        public List<string> Tags { get; set; } = new();
+        public int ChunkIndex { get; set; }
+        public int TotalChunks { get; set; }
+        public int TextLength { get; set; }
     }
 
     #endregion

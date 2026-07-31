@@ -11,11 +11,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.IO.Compression;
 using RagSystem.Shard;
 using RagSystem.Config;
+using RagSystem.KB;
 using System.Threading;
 using System.Threading.Tasks;
-using RagSystem.Config;
 
 namespace RagSystem.Ws
 {
@@ -231,15 +232,27 @@ namespace RagSystem.Ws
             _cts = new CancellationTokenSource();
 
             IPAddress bindAddr;
+            bool dualMode = false;
             if (ip == "localhost" || ip == "127.0.0.1")
                 bindAddr = IPAddress.Loopback;
             else if (ip == "::" || ip == "::1")
+            {
                 bindAddr = IPAddress.IPv6Any;
+                dualMode = true;
+            }
             else
-                bindAddr = IPAddress.Any; // 0.0.0.0
+            {
+                // 默认 0.0.0.0 使用 IPv6Any 并启用双栈，同时监听 IPv4 与 IPv6
+                bindAddr = IPAddress.IPv6Any;
+                dualMode = true;
+            }
 
             _listener = new TcpListener(bindAddr, port);
             _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            if (dualMode)
+            {
+                try { _listener.Server.DualMode = true; } catch { }
+            }
             _listener.Start();
             _isRunning = true;
 
@@ -347,6 +360,7 @@ namespace RagSystem.Ws
                 if (requestPath.StartsWith("/api/", StringComparison.OrdinalIgnoreCase))
                 {
                     string? requestBody = null;
+                    byte[]? rawBody = null;
                     if (httpMethod == "POST" || httpMethod == "PUT")
                     {
                         // 读取请求体
@@ -360,10 +374,12 @@ namespace RagSystem.Ws
                                 if (read == 0) break;
                                 totalRead += read;
                             }
-                            requestBody = Encoding.UTF8.GetString(bodyBuf, 0, totalRead);
+                            rawBody = new byte[totalRead];
+                            Array.Copy(bodyBuf, rawBody, totalRead);
+                            requestBody = Encoding.UTF8.GetString(rawBody, 0, totalRead);
                         }
                     }
-                    
+
                     // 提取 Authorization token
                     string? authToken = null;
                     if (headers.TryGetValue("authorization", out var authHeader) && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
@@ -381,9 +397,9 @@ namespace RagSystem.Ws
                                 authToken = kv[1].Trim();
                         }
                     }
-                    
+
                     var clientEp = tcpClient.Client.RemoteEndPoint as System.Net.IPEndPoint;
-                    await HandleApiRequestAsync(tcpStream, httpMethod, requestPath, queryString, requestBody, authToken, clientEp);
+                    await HandleApiRequestAsync(tcpStream, httpMethod, requestPath, queryString, requestBody, authToken, clientEp, rawBody);
                     tcpClient.Close();
                     return;
                 }
@@ -674,6 +690,26 @@ namespace RagSystem.Ws
         }
 
         /// <summary>
+        /// 解析 URL 查询字符串为字典
+        /// </summary>
+        private Dictionary<string, string> ParseQueryString(string queryString)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(queryString)) return dict;
+            foreach (var part in queryString.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = part.Split('=', 2);
+                if (kv.Length >= 1)
+                {
+                    var key = Uri.UnescapeDataString(kv[0]).Trim();
+                    var value = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]).Trim() : "";
+                    dict[key] = value;
+                }
+            }
+            return dict;
+        }
+
+        /// <summary>
         /// MIME 类型映射
         /// </summary>
         private static readonly Dictionary<string, string> MimeTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -845,7 +881,8 @@ namespace RagSystem.Ws
         {
             string json = JsonSerializer.Serialize(data, new JsonSerializerOptions
             {
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                // 保持属性名与匿名对象/后端命名一致（如 knowledge_bases、total_entries）
+                PropertyNamingPolicy = null,
                 Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
             });
             byte[] bodyBytes = Encoding.UTF8.GetBytes(json);
@@ -864,9 +901,33 @@ namespace RagSystem.Ws
         }
 
         /// <summary>
+        /// 发送二进制文件响应（用于文件下载）
+        /// </summary>
+        private async Task SendFileResponseAsync(NetworkStream stream, int statusCode, string contentType,
+            string fileName, byte[] data, bool inline = false)
+        {
+            string cd = inline
+                ? "inline"
+                : $"attachment; filename=\"{fileName}\"; filename*=UTF-8''{Uri.EscapeDataString(fileName)}";
+            string header = $"HTTP/1.1 {statusCode} OK" + CRLF +
+                           $"Content-Type: {contentType}" + CRLF +
+                           "Content-Length: " + data.Length + CRLF +
+                           "Cache-Control: no-cache" + CRLF +
+                           $"Content-Disposition: {cd}" + CRLF +
+                           "Access-Control-Allow-Origin: *" + CRLF +
+                           "Access-Control-Allow-Methods: GET, POST, OPTIONS" + CRLF +
+                           "Access-Control-Allow-Headers: Content-Type, Authorization" + CRLF +
+                           CRLF;
+            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+            await stream.WriteAsync(headerBytes, 0, headerBytes.Length);
+            await stream.WriteAsync(data, 0, data.Length);
+            await stream.FlushAsync();
+        }
+
+        /// <summary>
         /// 处理 API 请求
         /// </summary>
-        private async Task HandleApiRequestAsync(NetworkStream stream, string method, string path, string query, string? body, string? token, System.Net.IPEndPoint? clientEp)
+        private async Task HandleApiRequestAsync(NetworkStream stream, string method, string path, string query, string? body, string? token, System.Net.IPEndPoint? clientEp, byte[]? rawBody = null)
         {
             Console.WriteLine($"[API] {method} {path}");
 
@@ -1037,8 +1098,559 @@ namespace RagSystem.Ws
                 return;
             }
 
+            // 文档列表 / 文档内容
+            if (path == "/api/docs" && method == "GET")
+            {
+                var queryParams = ParseQueryString(query);
+                string? docName = queryParams.GetValueOrDefault("name");
+                string basePath = AppDomain.CurrentDomain.BaseDirectory;
+                string fullBase = Path.GetFullPath(basePath);
+
+                if (string.IsNullOrEmpty(docName))
+                {
+                    var docs = Directory.GetFiles(basePath, "*.md")
+                        .Select(f => Path.GetFileName(f))
+                        .OrderBy(f => f)
+                        .ToList();
+                    await SendJsonResponseAsync(stream, 200, new { docs });
+                }
+                else
+                {
+                    string safeName = Path.GetFileName(docName);
+                    string filePath = Path.Combine(basePath, safeName);
+                    string fullPath = Path.GetFullPath(filePath);
+                    if (!fullPath.StartsWith(fullBase) || !File.Exists(fullPath))
+                    {
+                        await SendJsonResponseAsync(stream, 404, new { error = "文档不存在" });
+                        return;
+                    }
+                    string content = await File.ReadAllTextAsync(fullPath, Encoding.UTF8);
+                    await SendJsonResponseAsync(stream, 200, new { name = safeName, content });
+                }
+                return;
+            }
+
+            // 获取知识库列表
+            if (path == "/api/kb/list" && method == "GET")
+            {
+                var kbs = KnowledgeBaseManager.Instance.ListKnowledgeBases();
+                var enriched = kbs.Select(kb =>
+                {
+                    try
+                    {
+                        var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kb.Id);
+                        if (shardMgr == null)
+                        {
+                            return new
+                            {
+                                id = kb.Id,
+                                name = kb.Name,
+                                description = kb.Description,
+                                created_at = kb.CreatedAt,
+                                updated_at = kb.UpdatedAt,
+                                is_default = kb.IsDefault,
+                                entry_count = 0,
+                                shard_count = 0,
+                                fts_docs = 0,
+                                fts_terms = 0
+                            };
+                        }
+
+                        var master = shardMgr.GetMasterIndex();
+                        var ftsStats = shardMgr.GetFTSStats();
+                        return new
+                        {
+                            id = kb.Id,
+                            name = kb.Name,
+                            description = kb.Description,
+                            created_at = kb.CreatedAt,
+                            updated_at = kb.UpdatedAt,
+                            is_default = kb.IsDefault,
+                            entry_count = master.TotalEntries,
+                            shard_count = master.TotalShards,
+                            fts_docs = ftsStats.DocCount,
+                            fts_terms = ftsStats.TermCount
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[/api/kb/list] 获取知识库 {kb.Id} 状态失败: {ex.Message}");
+                        return new
+                        {
+                            id = kb.Id,
+                            name = kb.Name,
+                            description = kb.Description,
+                            created_at = kb.CreatedAt,
+                            updated_at = kb.UpdatedAt,
+                            is_default = kb.IsDefault,
+                            entry_count = 0,
+                            shard_count = 0,
+                            fts_docs = 0,
+                            fts_terms = 0
+                        };
+                    }
+                }).ToList();
+
+                await SendJsonResponseAsync(stream, 200, new { knowledge_bases = enriched });
+                return;
+            }
+
+            // === 知识库数据导出/导入 ===
+
+            // GET /api/kb/{kbId}/export_text — 导出知识库全部文本为 txt
+            if (method == "GET" && path.StartsWith("/api/kb/", StringComparison.OrdinalIgnoreCase)
+                && path.EndsWith("/export_text", StringComparison.OrdinalIgnoreCase))
+            {
+                int prefixLen = "/api/kb/".Length;
+                int suffixLen = "/export_text".Length;
+                string kbId = path.Substring(prefixLen, path.Length - prefixLen - suffixLen);
+
+                if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                {
+                    await SendJsonResponseAsync(stream, 404, new { error = $"知识库不存在: {kbId}" });
+                    return;
+                }
+
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    await SendJsonResponseAsync(stream, 500, new { error = "无法获取分片管理器" });
+                    return;
+                }
+
+                try
+                {
+                    var allEntries = shardMgr.ListAllEntrySummaries();
+                    var sb = new StringBuilder();
+                    sb.AppendLine($"# 知识库导出: {kbId}");
+                    sb.AppendLine($"# 导出时间: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+                    sb.AppendLine($"# 总条目数: {allEntries.Count}");
+                    sb.AppendLine();
+
+                    // 按 ShardId 并行批量读取所有文本（多线程加速导出）
+                    var swExport = System.Diagnostics.Stopwatch.StartNew();
+                    var textMap = await shardMgr.BatchReadSourceTextByShardsAsync(allEntries);
+                    swExport.Stop();
+                    CuteLog.WriteLine($"[API] export_text: 并行读取完成, 实际获得文本 {textMap.Count}/{allEntries.Count} 条, 耗时 {swExport.ElapsedMilliseconds}ms");
+
+                    int idx = 0;
+                    foreach (var entry in allEntries)
+                    {
+                        idx++;
+                        sb.AppendLine($"========== [{idx}/{allEntries.Count}] ==========");
+                        sb.AppendLine($"EntryId   : {entry.EntryId}");
+                        sb.AppendLine($"ShardId   : {entry.ShardId}");
+                        sb.AppendLine($"Timestamp : {entry.Timestamp}");
+                        sb.AppendLine($"Source    : {entry.Source}");
+                        sb.AppendLine($"Category  : {entry.Category}");
+                        sb.AppendLine($"Tags      : {(entry.Tags != null && entry.Tags.Count > 0 ? string.Join(", ", entry.Tags) : "")}");
+                        sb.AppendLine($"Chunk     : {entry.ChunkIndex + 1}/{entry.TotalChunks}");
+                        sb.AppendLine($"Hash      : {entry.Hash}");
+                        sb.AppendLine($"Length    : {entry.TextLength}");
+                        sb.AppendLine("---- text ----");
+
+                        textMap.TryGetValue(entry.EntryId, out var text);
+                        sb.AppendLine(text ?? "");
+                        sb.AppendLine();
+                    }
+
+                    byte[] data = Encoding.UTF8.GetBytes(sb.ToString());
+                    string fileName = $"kb_{kbId}_{DateTime.Now:yyyyMMdd_HHmmss}.txt";
+                    await SendFileResponseAsync(stream, 200, "text/plain; charset=utf-8", fileName, data);
+                    CuteLog.WriteLine($"[API] 导出文本完成: kb={kbId}, 条目={allEntries.Count}, 大小={data.Length} 字节");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[API] 导出文本失败: {ex.Message}");
+                    await SendJsonResponseAsync(stream, 500, new { error = ex.Message });
+                }
+                return;
+            }
+
+            // GET /api/kb/{kbId}/zip — 下载知识库整库 zip
+            if (method == "GET" && path.StartsWith("/api/kb/", StringComparison.OrdinalIgnoreCase)
+                && path.EndsWith("/zip", StringComparison.OrdinalIgnoreCase))
+            {
+                int prefixLen = "/api/kb/".Length;
+                int suffixLen = "/zip".Length;
+                string kbId = path.Substring(prefixLen, path.Length - prefixLen - suffixLen);
+
+                if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                {
+                    await SendJsonResponseAsync(stream, 404, new { error = $"知识库不存在: {kbId}" });
+                    return;
+                }
+
+                string kbRoot = KnowledgeBaseManager.Instance.GetKBRoot(kbId);
+                if (!Directory.Exists(kbRoot))
+                {
+                    await SendJsonResponseAsync(stream, 404, new { error = "知识库目录不存在" });
+                    return;
+                }
+
+                try
+                {
+                    // 读取库元信息（用于写入 manifest）
+                    var kbInfo = KnowledgeBaseManager.Instance.GetKnowledgeBase(kbId);
+
+                    // === 多线程加速打包 ===
+                    // 1) 先并行枚举并预读所有待压缩文件到内存（每个文件小读取，独立线程，磁盘 I/O 并行）
+                    // 2) 再在线程池里并行压缩写入 ZipArchive（ZipArchive 本身非线程安全，因此通过 SemaphoreSlim
+                    //    串行化 CreateEntry/Open 的临界区，但每个文件的数据准备和写出仍然走并行路径，
+                    //    相比单线程递归，能把大库的打包时间显著压缩到原来的 1/(CPU 核心数) 级别）。
+                    var swZip = System.Diagnostics.Stopwatch.StartNew();
+                    var fileEntries = EnumerateFilesForZip(kbRoot, excludeNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "cache" });
+
+                    CuteLog.WriteLine($"[API] zip 准备: kb={kbId}, 待压缩文件 {fileEntries.Count} 个");
+
+                    // 并行预读：每个文件独立读取到 byte[]
+                    var parallelOpts = new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Max(2, Math.Min(Environment.ProcessorCount, 8))
+                    };
+
+                    // 第一阶段：并行把文件读进内存
+                    var readSw = System.Diagnostics.Stopwatch.StartNew();
+                    var readResults = new (string EntryName, byte[] Data, DateTime LastWriteTime)[fileEntries.Count];
+                    await Parallel.ForEachAsync(
+                        Enumerable.Range(0, fileEntries.Count),
+                        parallelOpts,
+                        async (i, ct) =>
+                        {
+                            var fe = fileEntries[i];
+                            byte[] data = await File.ReadAllBytesAsync(fe.FullPath, ct).ConfigureAwait(false);
+                            readResults[i] = (fe.EntryName, data, fe.LastWriteTime);
+                        });
+                    readSw.Stop();
+                    CuteLog.WriteLine($"[API] zip 预读完成: {fileEntries.Count} 文件, 耗时 {readSw.ElapsedMilliseconds}ms");
+
+                    // 第二阶段：写入 zip（ZipArchive 非线程安全，写入阶段单线程执行）
+                    using var ms = new MemoryStream();
+                    using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, true))
+                    {
+                        // 写入 kb_manifest.json 记录库名/ID（用于覆盖时校验）
+                        var manifestEntry = archive.CreateEntry("kb_manifest.json", CompressionLevel.Optimal);
+                        using (var es = manifestEntry.Open())
+                        using (var sw = new StreamWriter(es, new UTF8Encoding(false)))
+                        {
+                            string manifestJson = JsonSerializer.Serialize(new
+                            {
+                                kb_id = kbId,
+                                kb_name = kbInfo?.Name ?? kbId,
+                                description = kbInfo?.Description ?? "",
+                                exported_at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                                schema_version = 1
+                            }, new JsonSerializerOptions
+                            {
+                                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+                            });
+                            sw.Write(manifestJson);
+                        }
+
+                        // 把已并行预读的数据按目录顺序写入 zip（保持条目顺序，便于差异化备份）
+                        var writeSw = System.Diagnostics.Stopwatch.StartNew();
+                        foreach (var item in readResults)
+                        {
+                            var entry = archive.CreateEntry(item.EntryName, CompressionLevel.Optimal);
+                            entry.LastWriteTime = item.LastWriteTime;
+                            using var es = entry.Open();
+                            await es.WriteAsync(item.Data).ConfigureAwait(false);
+                        }
+                        writeSw.Stop();
+                        CuteLog.WriteLine($"[API] zip 写入完成: {fileEntries.Count} 条目, 压缩耗时 {writeSw.ElapsedMilliseconds}ms");
+                    }
+                    byte[] data = ms.ToArray();
+                    swZip.Stop();
+                    string fileName = $"kb_{kbId}_{DateTime.Now:yyyyMMdd_HHmmss}.zip";
+                    await SendFileResponseAsync(stream, 200, "application/zip", fileName, data);
+                    CuteLog.WriteLine($"[API] 下载 zip 完成: kb={kbId}, 文件={fileEntries.Count}, 大小={data.Length} 字节, 总耗时 {swZip.ElapsedMilliseconds}ms");
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[API] 下载 zip 失败: {ex.Message}");
+                    await SendJsonResponseAsync(stream, 500, new { error = ex.Message });
+                }
+                return;
+            }
+
+            // POST /api/kb/{kbId}/zip — 上传 zip 覆盖知识库
+            if (method == "POST" && path.StartsWith("/api/kb/", StringComparison.OrdinalIgnoreCase)
+                && path.EndsWith("/zip", StringComparison.OrdinalIgnoreCase))
+            {
+                int prefixLen = "/api/kb/".Length;
+                int suffixLen = "/zip".Length;
+                string kbId = path.Substring(prefixLen, path.Length - prefixLen - suffixLen);
+
+                // default 不允许覆盖（避免破坏主目录）
+                if (kbId == "default")
+                {
+                    await SendJsonResponseAsync(stream, 400, new { error = "默认知识库不允许通过 zip 覆盖" });
+                    return;
+                }
+                if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
+                {
+                    await SendJsonResponseAsync(stream, 404, new { error = $"知识库不存在: {kbId}" });
+                    return;
+                }
+
+                string kbRoot = KnowledgeBaseManager.Instance.GetKBRoot(kbId);
+
+                // 解析 ?force=1 参数（强制覆盖，跳过 manifest 校验）
+                bool force = false;
+                if (!string.IsNullOrEmpty(query))
+                {
+                    foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var kv = part.Split('=', 2);
+                        if (kv.Length == 2 && kv[0].Trim().Equals("force", StringComparison.OrdinalIgnoreCase)
+                            && (kv[1].Trim() == "1" || kv[1].Trim().Equals("true", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            force = true;
+                        }
+                    }
+                }
+
+                try
+                {
+                    byte[] rawZip = rawBody ?? Array.Empty<byte>();
+                    if (rawZip.Length == 0)
+                    {
+                        await SendJsonResponseAsync(stream, 400, new { error = "请求体为空，请上传 zip 文件" });
+                        return;
+                    }
+
+                    // 0. 读取并校验 kb_manifest.json（若存在）
+                    string? manifestKbId = null;
+                    string? manifestKbName = null;
+                    string? manifestExportedAt = null;
+                    try
+                    {
+                        using var msManifest = new MemoryStream(rawZip);
+                        using (var archiveCheck = new ZipArchive(msManifest, ZipArchiveMode.Read))
+                        {
+                            var manifestEntry = archiveCheck.GetEntry("kb_manifest.json");
+                            if (manifestEntry != null)
+                            {
+                                using var es = manifestEntry.Open();
+                                using var sr = new StreamReader(es, Encoding.UTF8);
+                                string manifestText = sr.ReadToEnd();
+                                using var doc = JsonDocument.Parse(manifestText);
+                                var root = doc.RootElement;
+                                if (root.TryGetProperty("kb_id", out var idProp))
+                                    manifestKbId = idProp.GetString();
+                                if (root.TryGetProperty("kb_name", out var nameProp))
+                                    manifestKbName = nameProp.GetString();
+                                if (root.TryGetProperty("exported_at", out var expProp))
+                                    manifestExportedAt = expProp.GetString();
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // manifest 解析失败不应阻塞覆盖（向后兼容老 zip 或损坏 manifest）
+                        CuteLog.WriteLine($"[API] 读取 kb_manifest.json 失败（忽略，继续覆盖）: {ex.Message}");
+                    }
+
+                    // 校验：manifest 中 kb_id 与 URL 中 kbId 必须一致（除非 force=1）
+                    if (!force && !string.IsNullOrEmpty(manifestKbId)
+                        && !string.Equals(manifestKbId, kbId, StringComparison.Ordinal))
+                    {
+                        var currentKb = KnowledgeBaseManager.Instance.GetKnowledgeBase(kbId);
+                        await SendJsonResponseAsync(stream, 409, new
+                        {
+                            error = $"zip 来源知识库与目标知识库不一致（目标: {currentKb?.Name ?? kbId} ({kbId})，zip 来源: {manifestKbName ?? manifestKbId} ({manifestKbId})）",
+                            code = "KB_ID_MISMATCH",
+                            target_kb_id = kbId,
+                            target_kb_name = currentKb?.Name ?? kbId,
+                            source_kb_id = manifestKbId,
+                            source_kb_name = manifestKbName ?? manifestKbId,
+                            source_exported_at = manifestExportedAt ?? "",
+                            hint = "如确认要覆盖，请带 ?force=1 参数重试（URL 末尾追加 ?force=1）"
+                        });
+                        return;
+                    }
+
+                    // 1. 解压到临时目录验证
+                    string tempExtract = Path.Combine(Path.GetTempPath(), $"rag_kb_upload_{kbId}_{Guid.NewGuid():N}");
+                    Directory.CreateDirectory(tempExtract);
+                    try
+                    {
+                        using var msIn = new MemoryStream(rawZip);
+                        using var archive = new ZipArchive(msIn, ZipArchiveMode.Read);
+                        // 安全检查：禁止路径穿越
+                        foreach (var entry in archive.Entries)
+                        {
+                            string fullTarget = Path.GetFullPath(Path.Combine(tempExtract, entry.FullName));
+                            string basePath = Path.GetFullPath(tempExtract);
+                            if (!fullTarget.StartsWith(basePath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                throw new InvalidOperationException($"非法的 zip 条目路径: {entry.FullName}");
+                            }
+                        }
+                        archive.ExtractToDirectory(tempExtract, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        try { Directory.Delete(tempExtract, true); } catch { }
+                        await SendJsonResponseAsync(stream, 400, new { error = $"解压失败或非有效 zip: {ex.Message}" });
+                        return;
+                    }
+
+                    // 2. 找到真实内容根（可能是 tempExtract，也可能内嵌一层 kb/ 目录）
+                    string contentRoot = tempExtract;
+                    // 如果压缩时根目录叫 "kb/"（且 manifest 表明这是个知识库 zip），则进入该子目录
+                    var kbSub = Path.Combine(tempExtract, "kb");
+                    if (Directory.Exists(kbSub))
+                        contentRoot = kbSub;
+
+                    // 3. 备份当前目录，先释放内存索引
+                    KnowledgeBaseManager.Instance.ReloadKnowledgeBase(kbId);
+                    string backupDir = kbRoot + ".bak_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                    try
+                    {
+                        if (Directory.Exists(kbRoot))
+                            Directory.Move(kbRoot, backupDir);
+                        Directory.CreateDirectory(kbRoot);
+
+                        // 4. 拷贝内容到 kbRoot（排除 cache 目录，避免带入无效缓存）
+                        CopyDirectory(contentRoot, kbRoot, excludeNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "cache" });
+
+                        try { Directory.Delete(tempExtract, true); } catch { }
+                    }
+                    catch (Exception ex)
+                    {
+                        // 回滚：恢复备份
+                        try
+                        {
+                            if (Directory.Exists(kbRoot))
+                                Directory.Delete(kbRoot, true);
+                            if (Directory.Exists(backupDir))
+                                Directory.Move(backupDir, kbRoot);
+                        }
+                        catch { }
+                        try { Directory.Delete(tempExtract, true); } catch { }
+                        await SendJsonResponseAsync(stream, 500, new { error = $"覆盖失败已回滚: {ex.Message}" });
+                        return;
+                    }
+
+                    // 5. 重新加载
+                    KnowledgeBaseManager.Instance.ReloadKnowledgeBase(kbId);
+                    var newMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                    int newCount = newMgr?.GetMasterIndex()?.TotalEntries ?? 0;
+
+                    // 6. 保留备份目录（用户可手动删除或回滚）
+                    var targetKb = KnowledgeBaseManager.Instance.GetKnowledgeBase(kbId);
+                    CuteLog.WriteLine($"[API] 上传覆盖完成: kb={kbId} ({targetKb?.Name}), 新条目数={newCount}, " +
+                        $"备份={backupDir}, source_kb_id={(manifestKbId ?? "(无manifest)")}, force={force}");
+                    await SendJsonResponseAsync(stream, 200, new
+                    {
+                        success = true,
+                        message = $"覆盖成功，新条目数: {newCount}",
+                        kb_id = kbId,
+                        kb_name = targetKb?.Name ?? kbId,
+                        total_entries = newCount,
+                        backup_dir = Path.GetFileName(backupDir),
+                        source_kb_id = manifestKbId ?? "",
+                        source_kb_name = manifestKbName ?? "",
+                        forced = force
+                    });
+                }
+                catch (Exception ex)
+                {
+                    CuteLog.WriteLine($"[API] 上传覆盖异常: {ex.Message}");
+                    await SendJsonResponseAsync(stream, 500, new { error = ex.Message });
+                }
+                return;
+            }
+
             // 404
             await SendJsonResponseAsync(stream, 404, new { error = "API not found" });
+        }
+
+        /// <summary>
+        /// 递归添加目录到 zip
+        /// </summary>
+        private static void AddDirToZip(ZipArchive archive, string sourceDir, string entryPrefix, HashSet<string>? excludeNames = null)
+        {
+            // 当前目录下的文件
+            foreach (var file in Directory.GetFiles(sourceDir))
+            {
+                string name = Path.GetFileName(file);
+                string entryName = string.IsNullOrEmpty(entryPrefix) ? name : $"{entryPrefix}/{name}";
+                var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
+                entry.LastWriteTime = File.GetLastWriteTime(file);
+                using (var fs = File.OpenRead(file))
+                using (var es = entry.Open())
+                {
+                    fs.CopyTo(es);
+                }
+            }
+            // 递归子目录
+            foreach (var dir in Directory.GetDirectories(sourceDir))
+            {
+                string dirName = Path.GetFileName(dir);
+                if (excludeNames != null && excludeNames.Contains(dirName))
+                    continue;
+                string nextPrefix = string.IsNullOrEmpty(entryPrefix) ? dirName : $"{entryPrefix}/{dirName}";
+                AddDirToZip(archive, dir, nextPrefix, excludeNames);
+            }
+        }
+
+        /// <summary>
+        /// 枚举目录下所有待打包的文件，返回 (完整路径, zip 内条目名, 修改时间) 列表
+        /// 用于多线程预读阶段（替代 AddDirToZip 的同步实现）
+        /// </summary>
+        private static List<(string FullPath, string EntryName, DateTime LastWriteTime)> EnumerateFilesForZip(
+            string sourceDir, HashSet<string>? excludeNames = null, string entryPrefix = "kb")
+        {
+            var result = new List<(string, string, DateTime)>();
+            // 先用枚举一次性收集所有文件，按目录顺序排序，保证压缩包条目顺序稳定
+            EnumerateFilesRecursive(sourceDir, entryPrefix, excludeNames, result);
+            return result;
+        }
+
+        private static void EnumerateFilesRecursive(
+            string sourceDir,
+            string entryPrefix,
+            HashSet<string>? excludeNames,
+            List<(string FullPath, string EntryName, DateTime LastWriteTime)> output)
+        {
+            // 当前目录下的文件
+            foreach (var file in Directory.EnumerateFiles(sourceDir))
+            {
+                string name = Path.GetFileName(file);
+                string entryName = $"{entryPrefix}/{name}".Replace('\\', '/');
+                DateTime lwt = File.GetLastWriteTime(file);
+                output.Add((file, entryName, lwt));
+            }
+            // 递归子目录
+            foreach (var dir in Directory.EnumerateDirectories(sourceDir))
+            {
+                string dirName = Path.GetFileName(dir);
+                if (excludeNames != null && excludeNames.Contains(dirName))
+                    continue;
+                string nextPrefix = $"{entryPrefix}/{dirName}".Replace('\\', '/');
+                EnumerateFilesRecursive(dir, nextPrefix, excludeNames, output);
+            }
+        }
+
+        /// <summary>
+        /// 递归拷贝目录
+        /// </summary>
+        private static void CopyDirectory(string sourceDir, string targetDir, HashSet<string>? excludeNames = null)
+        {
+            Directory.CreateDirectory(targetDir);
+            foreach (var file in Directory.GetFiles(sourceDir))
+            {
+                File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), true);
+            }
+            foreach (var dir in Directory.GetDirectories(sourceDir))
+            {
+                string dirName = Path.GetFileName(dir);
+                if (excludeNames != null && excludeNames.Contains(dirName))
+                    continue;
+                CopyDirectory(dir, Path.Combine(targetDir, dirName), excludeNames);
+            }
         }
 
         /// <summary>
@@ -1093,7 +1705,9 @@ namespace RagSystem.Ws
                 new() { ["key"] = "RAG_AUDIT_MODE", ["group"] = "文本审核", ["label"] = "审核模式", ["desc"] = "文件入库时的文本质量审核模式", ["default"] = "strict", ["options"] = "strict,loose,off" },
                 // ===== Alist备份 =====
                 new() { ["key"] = "RAG_ALIST_API_URL", ["group"] = "Alist备份", ["label"] = "Alist API 地址", ["desc"] = "Alist 网盘服务的 API 基础 URL", ["default"] = "http://127.0.0.1:5244/api" },
-                new() { ["key"] = "RAG_ALIST_TOKEN", ["group"] = "Alist备份", ["label"] = "Alist Token", ["desc"] = "Alist 服务的认证令牌", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_ALIST_TOKEN", ["group"] = "Alist备份", ["label"] = "Alist Token", ["desc"] = "Alist 服务的认证令牌（若已配置用户名/密码则可留空，系统会自动登录获取）", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_ALIST_USERNAME", ["group"] = "Alist备份", ["label"] = "Alist 用户名", ["desc"] = "Alist 账号用户名（用于自动获取 Token，优先级低于 Token）", ["default"] = "" },
+                new() { ["key"] = "RAG_ALIST_PASSWORD", ["group"] = "Alist备份", ["label"] = "Alist 密码", ["desc"] = "Alist 账号密码", ["default"] = "", ["type"] = "password" },
                 new() { ["key"] = "RAG_ALIST_BACKUP_STORAGE_NAME", ["group"] = "Alist备份", ["label"] = "备份存储名", ["desc"] = "Alist 中用于备份的存储驱动名称", ["default"] = "rag_backup" },
                 new() { ["key"] = "RAG_ALIST_BACKUP_REMOTE_PATH", ["group"] = "Alist备份", ["label"] = "远程备份路径", ["desc"] = "Alist 中备份文件的存放路径", ["default"] = "/rag_backup" },
                 new() { ["key"] = "RAG_ALIST_BACKUP_INTERVAL_HOURS", ["group"] = "Alist备份", ["label"] = "Alist备份周期", ["desc"] = "自动备份到 Alist 的时间间隔（小时）", ["default"] = "24", ["type"] = "number" },

@@ -1185,13 +1185,101 @@ namespace RagSystem.Backup
             return Convert.ToHexString(hashBytes);
         }
 
+        /// <summary>
+        /// 通过用户名/密码登录 Alist 获取 Token 并持久化到 config.json
+        /// 若已有有效 Token 则直接返回 true
+        /// </summary>
+        public async Task<(bool Success, string Token, string Message)> LoginAndGetTokenAsync()
+        {
+            var config = ConfigManager.Instance.Config.Service;
+            if (string.IsNullOrWhiteSpace(config.AlistApiUrl))
+                return (false, "", "未配置 Alist API 地址");
+
+            if (string.IsNullOrWhiteSpace(config.AlistUsername) || string.IsNullOrWhiteSpace(config.AlistPassword))
+                return (false, "", "未配置 Alist 用户名或密码");
+
+            try
+            {
+                var url = $"{config.AlistApiUrl.TrimEnd('/')}/auth/login";
+                var payload = JsonSerializer.Serialize(new
+                {
+                    username = config.AlistUsername,
+                    password = config.AlistPassword
+                });
+
+                var content = new StringContent(payload, Encoding.UTF8, "application/json");
+                var response = await _httpClient.PostAsync(url, content);
+                var responseJson = await response.Content.ReadAsStringAsync();
+
+                if (!response.IsSuccessStatusCode)
+                    return (false, "", $"HTTP {response.StatusCode}: {responseJson}");
+
+                var respObj = JsonSerializer.Deserialize<JsonElement>(responseJson);
+                if (respObj.TryGetProperty("code", out var codeEl) && codeEl.GetInt32() != 200)
+                {
+                    var msg = respObj.TryGetProperty("message", out var msgEl) ? msgEl.GetString() : "未知错误";
+                    return (false, "", $"Alist 登录失败: {msg}");
+                }
+
+                // 提取 token：data.token
+                if (respObj.TryGetProperty("data", out var dataEl) &&
+                    dataEl.TryGetProperty("token", out var tokenEl))
+                {
+                    var token = tokenEl.GetString() ?? "";
+                    if (string.IsNullOrWhiteSpace(token))
+                        return (false, "", "Alist 返回的 token 为空");
+
+                    // 持久化到 config.json
+                    config.AlistToken = token;
+                    ConfigManager.Instance.SaveConfigPublic();
+                    Console.WriteLine($"[AlistBackup] 通过用户名/密码自动获取 Token 成功");
+                    return (true, token, "Token 获取成功并已保存");
+                }
+
+                return (false, "", "Alist 响应中未找到 token 字段");
+            }
+            catch (Exception ex)
+            {
+                return (false, "", $"登录异常: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 确保有效 Token：优先用配置中的 Token，为空时按用户名/密码登录获取
+        /// </summary>
+        private async Task<string> EnsureTokenAsync()
+        {
+            var config = ConfigManager.Instance.Config.Service;
+
+            // 已配置 Token，直接使用
+            if (!string.IsNullOrWhiteSpace(config.AlistToken))
+                return config.AlistToken;
+
+            // Token 为空，尝试用用户名/密码登录
+            if (!string.IsNullOrWhiteSpace(config.AlistUsername) &&
+                !string.IsNullOrWhiteSpace(config.AlistPassword))
+            {
+                var (ok, token, msg) = await LoginAndGetTokenAsync();
+                if (ok) return token;
+                Console.WriteLine($"[AlistBackup] 自动获取 Token 失败: {msg}");
+            }
+
+            return "";
+        }
+
         private async Task<JsonElement> AlistApiCall(string endpoint, object? payload = null)
         {
             var config = ConfigManager.Instance.Config.Service;
             var url = $"{config.AlistApiUrl.TrimEnd('/')}/{endpoint}";
 
+            // Token 为空时自动获取
+            var token = config.AlistToken;
+            if (string.IsNullOrWhiteSpace(token))
+                token = await EnsureTokenAsync();
+
             var request = new HttpRequestMessage(HttpMethod.Post, url);
-            request.Headers.Add("Authorization", config.AlistToken);
+            if (!string.IsNullOrWhiteSpace(token))
+                request.Headers.Add("Authorization", token);
 
             if (payload != null)
             {
@@ -1213,11 +1301,17 @@ namespace RagSystem.Backup
                 var config = ConfigManager.Instance.Config.Service;
                 var url = $"{config.AlistApiUrl.TrimEnd('/')}/fs/put";
 
+                // Token 为空时自动获取
+                var token = config.AlistToken;
+                if (string.IsNullOrWhiteSpace(token))
+                    token = await EnsureTokenAsync();
+
                 using var fileStream = File.OpenRead(localPath);
                 var fileSize = fileStream.Length;
 
                 var request = new HttpRequestMessage(HttpMethod.Put, url);
-                request.Headers.Add("Authorization", config.AlistToken);
+                if (!string.IsNullOrWhiteSpace(token))
+                    request.Headers.Add("Authorization", token);
                 // File-Path 必须 URL 编码，不能用 Base64！
                 request.Headers.Add("File-Path", Uri.EscapeDataString(remotePath));
                 request.Headers.Add("As-Task", "true");
@@ -1268,10 +1362,16 @@ namespace RagSystem.Backup
             {
                 var config = ConfigManager.Instance.Config.Service;
 
+                // Token 为空时自动获取
+                var token = config.AlistToken;
+                if (string.IsNullOrWhiteSpace(token))
+                    token = await EnsureTokenAsync();
+
                 // 先获取下载链接
                 var url = $"{config.AlistApiUrl.TrimEnd('/')}/fs/get";
                 var request = new HttpRequestMessage(HttpMethod.Post, url);
-                request.Headers.Add("Authorization", config.AlistToken);
+                if (!string.IsNullOrWhiteSpace(token))
+                    request.Headers.Add("Authorization", token);
                 var payload = JsonSerializer.Serialize(new { path = remotePath });
                 request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
 

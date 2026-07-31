@@ -178,7 +178,7 @@ namespace rag库
             RegisterKBActions();
 
             // 9.5. 启动自动备份调度器（如果配置了 Alist）
-            StartBackupScheduler();
+            _ = StartBackupScheduler();
 
             // 10. 启动 WebSocket 服务
             await WsServer.Instance.StartAsync();
@@ -1970,6 +1970,31 @@ namespace rag库
 
         private static void RegisterBackupActions()
         {
+            // alist_login: 用用户名/密码自动登录 Alist 获取 Token
+            WsServer.Instance.Router.Register("alist_login", async (request, client) =>
+            {
+                Console.WriteLine("[Action] alist_login: 尝试用用户名/密码登录 Alist");
+                var (ok, token, msg) = await AlistBackupManager.Instance.LoginAndGetTokenAsync();
+                if (ok)
+                {
+                    return new WsResponse
+                    {
+                        Type = "response",
+                        Message = msg,
+                        Data = new
+                        {
+                            success = true,
+                            message = msg,
+                            token_preview = token.Length > 12 ? token[..12] + "..." : token
+                        }
+                    };
+                }
+                else
+                {
+                    return new WsResponse { Type = "error", Message = msg };
+                }
+            });
+
             // backup_now: 立即执行备份
             WsServer.Instance.Router.Register("backup_now", async (request, client) =>
             {
@@ -2350,6 +2375,107 @@ namespace rag库
 
         private static void RegisterKBActions()
         {
+            // list_kb_contents: 分页列出知识库所有条目（含文本）
+            WsServer.Instance.Router.Register("list_kb_contents", async (request, client) =>
+            {
+                string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
+                    ? kb.GetString() ?? "default" : "default";
+                int page = request.Data?.TryGetProperty("page", out var pg) == true
+                    ? pg.GetInt32() : 1;
+                int pageSize = request.Data?.TryGetProperty("page_size", out var ps) == true
+                    ? ps.GetInt32() : 20;
+                bool includeText = request.Data?.TryGetProperty("include_text", out var it) == true
+                    ? it.GetBoolean() : true;
+
+                if (page < 1) page = 1;
+                if (pageSize < 1) pageSize = 20;
+                if (pageSize > 200) pageSize = 200;
+
+                Console.WriteLine($"[Action] list_kb_contents: kb={kbId}, page={page}, page_size={pageSize}");
+
+                var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
+                if (shardMgr == null)
+                {
+                    return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
+                await client.SendProgressAsync("list_kb_contents", $"正在扫描知识库 {kbId}...");
+
+                var allEntries = shardMgr.ListAllEntrySummaries();
+                int total = allEntries.Count;
+                int totalPages = (int)Math.Ceiling(total / (double)pageSize);
+                if (totalPages < 1) totalPages = 1;
+                if (page > totalPages) page = totalPages;
+
+                int skip = (page - 1) * pageSize;
+                var pageEntries = allEntries.Skip(skip).Take(pageSize).ToList();
+
+                // 批量读取当前页的文本
+                var resultItems = new List<object>();
+                if (includeText)
+                {
+                    var byShard = pageEntries.GroupBy(e => e.ShardId);
+                    foreach (var grp in byShard)
+                    {
+                        var ids = grp.Select(e => e.EntryId).ToList();
+                        var texts = shardMgr.BatchReadSourceText(grp.Key, ids);
+                        foreach (var entry in grp)
+                        {
+                            texts.TryGetValue(entry.EntryId, out var text);
+                            resultItems.Add(new
+                            {
+                                entry_id = entry.EntryId,
+                                shard_id = entry.ShardId,
+                                timestamp = entry.Timestamp,
+                                hash = entry.Hash,
+                                source = entry.Source,
+                                category = entry.Category,
+                                tags = entry.Tags,
+                                chunk_index = entry.ChunkIndex,
+                                total_chunks = entry.TotalChunks,
+                                text_length = entry.TextLength,
+                                text = text ?? ""
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var entry in pageEntries)
+                    {
+                        resultItems.Add(new
+                        {
+                            entry_id = entry.EntryId,
+                            shard_id = entry.ShardId,
+                            timestamp = entry.Timestamp,
+                            hash = entry.Hash,
+                            source = entry.Source,
+                            category = entry.Category,
+                            tags = entry.Tags,
+                            chunk_index = entry.ChunkIndex,
+                            total_chunks = entry.TotalChunks,
+                            text_length = entry.TextLength,
+                            text = ""
+                        });
+                    }
+                }
+
+                return new WsResponse
+                {
+                    Type = "response",
+                    Message = $"共 {total} 条，第 {page}/{totalPages} 页",
+                    Data = new
+                    {
+                        kb_id = kbId,
+                        total = total,
+                        page = page,
+                        page_size = pageSize,
+                        total_pages = totalPages,
+                        entries = resultItems
+                    }
+                };
+            });
+
             WsServer.Instance.Router.Register("kb_list", async (request, client) =>
             {
                 var kbs = KnowledgeBaseManager.Instance.ListKnowledgeBases();
@@ -2569,14 +2695,14 @@ namespace rag库
         public static void RestartBackupScheduler()
         {
             StopBackupScheduler();
-            StartBackupScheduler();
+            _ = StartBackupScheduler();
         }
 
         /// <summary>
         /// 启动自动备份调度器
         /// 仅在配置了 Alist API URL 时启用
         /// </summary>
-        private static void StartBackupScheduler()
+        private static async Task StartBackupScheduler()
         {
             var config = ConfigManager.Instance.Config.Service;
             
@@ -2588,10 +2714,24 @@ namespace rag库
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(config.AlistToken) &&
+                (string.IsNullOrWhiteSpace(config.AlistUsername) || string.IsNullOrWhiteSpace(config.AlistPassword)))
+            {
+                Console.WriteLine("[BackupScheduler] 未配置 Alist Token 或用户名/密码，自动备份已禁用");
+                return;
+            }
+
+            // 若仅有用户名/密码，自动登录获取 Token
             if (string.IsNullOrWhiteSpace(config.AlistToken))
             {
-                Console.WriteLine("[BackupScheduler] 未配置 Alist Token，自动备份已禁用");
-                return;
+                Console.WriteLine("[BackupScheduler] 检测到未配置 Token，尝试用用户名/密码登录...");
+                var (ok, _, msg) = await AlistBackupManager.Instance.LoginAndGetTokenAsync();
+                if (!ok)
+                {
+                    Console.WriteLine($"[BackupScheduler] 自动登录失败: {msg}，自动备份已禁用");
+                    return;
+                }
+                Console.WriteLine("[BackupScheduler] 自动登录成功，Token 已保存");
             }
 
             var intervalHours = config.AlistBackupIntervalHours;
