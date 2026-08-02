@@ -209,15 +209,20 @@ namespace RagSystem.Shard
             float threshold)
         {
             var scored = new List<(string id, float score)>(entries.Count);
+            int skippedDim = 0;
 
             foreach (var entry in entries)
             {
+                // 维度不匹配（换模型后旧数据混存场景）：跳过而非抛异常
+                if (entry.Vector == null || entry.Vector.Length != query.Length) { skippedDim++; continue; }
                 float score = CosineSimilarity(query, entry.Vector);
                 if (score >= threshold)
                 {
                     scored.Add((entry.Id, score));
                 }
             }
+            if (skippedDim > 0)
+                Console.WriteLine($"[VectorIndex] ⚠ 跳过 {skippedDim} 个维度不匹配向量（疑似旧模型残留数据）");
 
             return scored
                 .OrderByDescending(x => x.score)
@@ -242,7 +247,8 @@ namespace RagSystem.Shard
         {
             int totalEntries = entries.Count;
             int numWorkers = Math.Min(Environment.ProcessorCount, 8); // 最多 8 线程，避免过度竞争
-            
+            int[] skippedByWorker = new int[numWorkers];
+
             // 计算每个线程的工作量
             int chunkSize = (totalEntries + numWorkers - 1) / numWorkers;
             var workerResults = new List<(string id, float score)>[numWorkers];
@@ -264,12 +270,14 @@ namespace RagSystem.Shard
                 for (int i = start; i < end; i++)
                 {
                     var entry = entries[i];
+                    // 维度不匹配跳过（防御性兜底，避免换模型后整个召回失败）
+                    if (entry.Vector == null || entry.Vector.Length != query.Length) { skippedByWorker[workerId]++; continue; }
                     float score = CosineSimilarity(query, entry.Vector);
-                    
+
                     if (score >= threshold)
                     {
                         localResults.Add((entry.Id, score));
-                        
+
                         // 本地剪枝：保持 topK * 2 条
                         if (localResults.Count > topK * 4)
                         {
@@ -287,6 +295,11 @@ namespace RagSystem.Shard
                     .Take(topK * 2)
                     .ToList();
             });
+
+            int totalSkipped = 0;
+            for (int i = 0; i < skippedByWorker.Length; i++) totalSkipped += skippedByWorker[i];
+            if (totalSkipped > 0)
+                Console.WriteLine($"[VectorIndex] ⚠ 跳过 {totalSkipped} 个维度不匹配向量（疑似旧模型残留数据）");
 
             // 合并所有线程的结果（无锁）
             return workerResults

@@ -81,6 +81,7 @@ namespace RagSystem.Embedding
             {
                 "ollama" => await GetOllamaEmbeddingAsync(text),
                 "bailian" => await GetBailianEmbeddingAsync(text),
+                "openai" or "siliconflow" => await GetOpenAICompatibleEmbeddingAsync(text),
                 _ => throw new NotSupportedException($"不支持的 provider: {provider}")
             };
         }
@@ -174,6 +175,55 @@ namespace RagSystem.Embedding
 
             return result.Output.Embeddings[0].Embedding!;
         }
+
+        /// <summary>
+        /// OpenAI 兼容的词嵌入接口
+        /// 适配：硅基流动 (SiliconFlow)、OpenAI、DeepSeek、月之暗面、智谱等所有走 /v1/embeddings 协议的服务
+        /// API: POST {api_url}  body={model, input}  返回 {data:[{embedding:[...]}]}
+        /// </summary>
+        private async Task<float[]> GetOpenAICompatibleEmbeddingAsync(string text)
+        {
+            var apiUrl = ConfigManager.GetEnv("RAG_EMBEDDING_API_URL");
+            var apiKey = ConfigManager.GetEnv("RAG_EMBEDDING_API_KEY");
+            var modelName = ConfigManager.GetEnv("RAG_EMBEDDING_MODEL_NAME", "text-embedding-3-small");
+
+            if (string.IsNullOrEmpty(apiKey))
+            {
+                throw new Exception("OpenAI 兼容服务的 API Key 未配置（请设置 RAG_EMBEDDING_API_KEY）");
+            }
+            if (string.IsNullOrEmpty(apiUrl))
+            {
+                throw new Exception("OpenAI 兼容服务的 API URL 未配置（请设置 RAG_EMBEDDING_API_URL，如 https://api.siliconflow.cn/v1/embeddings）");
+            }
+
+            // OpenAI 协议：{ "input": "文本", "model": "模型名", "encoding_format": "float" }
+            var requestBody = new
+            {
+                model = modelName,
+                input = text,
+                encoding_format = "float"
+            };
+
+            var json = JsonSerializer.Serialize(requestBody);
+            var request = new HttpRequestMessage(HttpMethod.Post, apiUrl)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("Authorization", $"Bearer {apiKey}");
+
+            var response = await _httpClient.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+
+            var responseJson = await response.Content.ReadAsStringAsync();
+            var result = JsonSerializer.Deserialize<OpenAIEmbeddingResponse>(responseJson);
+
+            if (result?.Data == null || result.Data.Length == 0 || result.Data[0].Embedding == null)
+            {
+                throw new Exception($"OpenAI 兼容服务返回的向量为空: {responseJson.Substring(0, Math.Min(200, responseJson.Length))}");
+            }
+
+            return result.Data[0].Embedding!;
+        }
     }
 
     #region 响应模型
@@ -222,6 +272,43 @@ namespace RagSystem.Embedding
 
     public class BailianEmbeddingUsage
     {
+        [JsonPropertyName("total_tokens")]
+        public int TotalTokens { get; set; }
+    }
+
+    // OpenAI 兼容响应（硅基流动 / OpenAI / DeepSeek 等）
+    public class OpenAIEmbeddingResponse
+    {
+        [JsonPropertyName("object")]
+        public string? Object { get; set; }
+
+        [JsonPropertyName("data")]
+        public OpenAIEmbeddingData[]? Data { get; set; }
+
+        [JsonPropertyName("model")]
+        public string? Model { get; set; }
+
+        [JsonPropertyName("usage")]
+        public OpenAIEmbeddingUsage? Usage { get; set; }
+    }
+
+    public class OpenAIEmbeddingData
+    {
+        [JsonPropertyName("object")]
+        public string? Object { get; set; }
+
+        [JsonPropertyName("index")]
+        public int Index { get; set; }
+
+        [JsonPropertyName("embedding")]
+        public float[]? Embedding { get; set; }
+    }
+
+    public class OpenAIEmbeddingUsage
+    {
+        [JsonPropertyName("prompt_tokens")]
+        public int PromptTokens { get; set; }
+
         [JsonPropertyName("total_tokens")]
         public int TotalTokens { get; set; }
     }

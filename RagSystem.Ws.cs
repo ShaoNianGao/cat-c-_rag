@@ -247,18 +247,47 @@ namespace RagSystem.Ws
                 dualMode = true;
             }
 
-            _listener = new TcpListener(bindAddr, port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            if (dualMode)
+            // 尝试启动监听：若端口冲突，自动回退到下一个空闲端口（最多 10 次）
+            int attemptPort = port;
+            int maxAttempts = 10;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
-                try { _listener.Server.DualMode = true; } catch { }
+                try
+                {
+                    _listener = new TcpListener(bindAddr, attemptPort);
+                    _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    if (dualMode)
+                    {
+                        try { _listener.Server.DualMode = true; } catch { }
+                    }
+                    _listener.Start();
+                    if (attemptPort != port)
+                    {
+                        Console.WriteLine($"[WsServer] ⚠ 端口 {port} 被占用，已自动切换到 {attemptPort}");
+                    }
+                    break;  // 成功
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                {
+                    _listener = null;
+                    if (attempt == maxAttempts - 1)
+                    {
+                        Console.WriteLine($"[WsServer] ✗ 端口 {port}~{attemptPort} 均被占用，放弃启动");
+                        throw;
+                    }
+                    attemptPort++;
+                }
             }
-            _listener.Start();
             _isRunning = true;
+            // 把最终生效的端口同步回配置（不影响磁盘上的 config.json，仅同步到进程内 env）
+            if (attemptPort != port)
+            {
+                ConfigManager.SetProcessEnv("RAG_WS_PORT", attemptPort.ToString());
+            }
 
-            Console.WriteLine($"[WsServer] WebSocket 服务已启动 (TcpListener)，监听: {bindAddr}:{port}");
+            Console.WriteLine($"[WsServer] WebSocket 服务已启动 (TcpListener)，监听: {bindAddr}:{attemptPort}");
             Console.WriteLine($"[WsServer] 等待客户端连接...");
-            Console.WriteLine($"[WsServer] ★ 浏览器访问: http://127.0.0.1:{port}/ ★");
+            Console.WriteLine($"[WsServer] ★ 浏览器访问: http://127.0.0.1:{attemptPort}/ ★");
 
             _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
         }
@@ -946,6 +975,31 @@ namespace RagSystem.Ws
                 {
                     needSetup = !hasPassword,
                     authenticated = ValidateToken(token)
+                });
+                return;
+            }
+
+            // 版本号（公开接口，用于前端/客户端核对部署版本）
+            if (path == "/api/version" && method == "GET")
+            {
+                var buildTime = new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)
+                    + TimeSpan.FromMilliseconds(rag库.BuildInfo.BuildTimestampMs);
+                await SendJsonResponseAsync(stream, 200, new
+                {
+                    version        = "1.3.1",
+                    build_time     = buildTime.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    build_time_ms  = rag库.BuildInfo.BuildTimestampMs,
+                    binary_sha256  = rag库.BuildInfo.BinarySha256,
+                    features       = new[] {
+                        "openai_compatible_embedding",
+                        "openai_compatible_rerank",
+                        "kb_embedding_fingerprint",
+                        "list_kb_contents",
+                        "ingest_text",
+                        "extract_keywords",
+                        "thread_pool",
+                        "auto_port_fallback"
+                    }
                 });
                 return;
             }
@@ -1661,15 +1715,15 @@ namespace RagSystem.Ws
             return new List<Dictionary<string, string>>
             {
                 // ===== 词嵌入 =====
-                new() { ["key"] = "RAG_EMBEDDING_PROVIDER", ["group"] = "词嵌入", ["label"] = "嵌入服务提供方", ["desc"] = "词嵌入模型服务类型", ["default"] = "ollama", ["options"] = "ollama,bailian" },
-                new() { ["key"] = "RAG_EMBEDDING_API_URL", ["group"] = "词嵌入", ["label"] = "嵌入 API 地址", ["desc"] = "词嵌入服务的完整 API URL", ["default"] = "http://127.0.0.1:11434/api/embeddings" },
-                new() { ["key"] = "RAG_EMBEDDING_API_KEY", ["group"] = "词嵌入", ["label"] = "嵌入 API 密钥", ["desc"] = "词嵌入服务的认证密钥（百炼需要）", ["default"] = "", ["type"] = "password" },
-                new() { ["key"] = "RAG_EMBEDDING_MODEL_NAME", ["group"] = "词嵌入", ["label"] = "嵌入模型名称", ["desc"] = "使用的词嵌入模型名称", ["default"] = "nomic-embed-text" },
+                new() { ["key"] = "RAG_EMBEDDING_PROVIDER", ["group"] = "词嵌入", ["label"] = "嵌入服务提供方", ["desc"] = "词嵌入模型服务类型；openai=OpenAI兼容协议（硅基流动/OpenAI/DeepSeek/智谱等）；bailian=阿里云百炼；ollama=本地Ollama", ["default"] = "ollama", ["options"] = "ollama,bailian,openai,siliconflow" },
+                new() { ["key"] = "RAG_EMBEDDING_API_URL", ["group"] = "词嵌入", ["label"] = "嵌入 API 地址", ["desc"] = "词嵌入服务的完整 API URL（OpenAI兼容填 /v1/embeddings 结尾的地址）", ["default"] = "http://127.0.0.1:11434/api/embeddings" },
+                new() { ["key"] = "RAG_EMBEDDING_API_KEY", ["group"] = "词嵌入", ["label"] = "嵌入 API 密钥", ["desc"] = "词嵌入服务的认证密钥（百炼/siliconflow/openai 都需要）", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_EMBEDDING_MODEL_NAME", ["group"] = "词嵌入", ["label"] = "嵌入模型名称", ["desc"] = "使用的词嵌入模型名称（硅基流动常用 BAAI/bge-m3；OpenAI 用 text-embedding-3-small）", ["default"] = "nomic-embed-text" },
                 // ===== 重排序 =====
-                new() { ["key"] = "RAG_RERANK_PROVIDER", ["group"] = "重排序", ["label"] = "重排序服务提供方", ["desc"] = "重排序模型服务类型", ["default"] = "ollama", ["options"] = "ollama,bailian" },
-                new() { ["key"] = "RAG_RERANK_API_URL", ["group"] = "重排序", ["label"] = "重排序 API 地址", ["desc"] = "重排序服务的完整 API URL", ["default"] = "http://127.0.0.1:11434/api/rerank" },
+                new() { ["key"] = "RAG_RERANK_PROVIDER", ["group"] = "重排序", ["label"] = "重排序服务提供方", ["desc"] = "重排序模型服务类型；openai=OpenAI兼容协议（硅基流动/Cohere/Jina）；bailian=阿里云百炼；ollama=本地Ollama", ["default"] = "ollama", ["options"] = "ollama,bailian,openai,siliconflow,cohere" },
+                new() { ["key"] = "RAG_RERANK_API_URL", ["group"] = "重排序", ["label"] = "重排序 API 地址", ["desc"] = "重排序服务的完整 API URL（OpenAI兼容填 /v1/rerank 结尾的地址）", ["default"] = "http://127.0.0.1:11434/api/rerank" },
                 new() { ["key"] = "RAG_RERANK_API_KEY", ["group"] = "重排序", ["label"] = "重排序 API 密钥", ["desc"] = "重排序服务的认证密钥", ["default"] = "", ["type"] = "password" },
-                new() { ["key"] = "RAG_RERANK_MODEL_NAME", ["group"] = "重排序", ["label"] = "重排序模型名称", ["desc"] = "使用的重排序模型名称", ["default"] = "ms-marco-MiniLM-L-6-v2" },
+                new() { ["key"] = "RAG_RERANK_MODEL_NAME", ["group"] = "重排序", ["label"] = "重排序模型名称", ["desc"] = "使用的重排序模型名称（硅基流动常用 BAAI/bge-reranker-v2-m3）", ["default"] = "ms-marco-MiniLM-L-6-v2" },
                 // ===== 服务基础 =====
                 new() { ["key"] = "RAG_WS_IP", ["group"] = "服务", ["label"] = "WebSocket 监听地址", ["desc"] = "WebSocket 服务绑定的 IP 地址", ["default"] = "0.0.0.0" },
                 new() { ["key"] = "RAG_WS_PORT", ["group"] = "服务", ["label"] = "WebSocket 端口", ["desc"] = "WebSocket 服务监听的端口号", ["default"] = "8888", ["type"] = "number" },

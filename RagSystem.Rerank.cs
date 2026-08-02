@@ -93,6 +93,7 @@ namespace RagSystem.Rerank
             {
                 "ollama" => await OllamaRerankAsync(query, documents, topK),
                 "bailian" => await BailianRerankAsync(query, documents, topK),
+                "openai" or "siliconflow" or "cohere" => await OpenAICompatibleRerankAsync(query, documents, topK),
                 _ => throw new NotSupportedException($"不支持的 provider: {provider}")
             };
         }
@@ -226,6 +227,74 @@ namespace RagSystem.Rerank
                 {
                     Index = r.Index,
                     Document = r.GetDocumentText(),
+                    Score = (float)r.RelevanceScore
+                })
+                .ToList();
+        }
+
+        /// <summary>
+        /// OpenAI 兼容的 Rerank 接口
+        /// 适配：硅基流动 (SiliconFlow) BAAI/bge-reranker-v2-m3、Cohere、Jina 等所有走 /v1/rerank 协议的服务
+        /// API: POST {api_url}  body={model, query, documents, top_n}
+        ///      返回 {results:[{index, relevance_score}]}
+        /// </summary>
+        private async Task<List<RerankResult>> OpenAICompatibleRerankAsync(string query, List<string> documents, int topK)
+        {
+            var apiUrl = ConfigManager.GetEnv("RAG_RERANK_API_URL");
+            var apiKey = ConfigManager.GetEnv("RAG_RERANK_API_KEY");
+            var modelName = ConfigManager.GetEnv("RAG_RERANK_MODEL_NAME", "BAAI/bge-reranker-v2-m3");
+
+            if (string.IsNullOrEmpty(apiKey))
+            {
+                throw new Exception("OpenAI 兼容 Rerank 服务的 API Key 未配置（请设置 RAG_RERANK_API_KEY）");
+            }
+            if (string.IsNullOrEmpty(apiUrl))
+            {
+                throw new Exception("OpenAI 兼容 Rerank 服务的 API URL 未配置（请设置 RAG_RERANK_API_URL，如 https://api.siliconflow.cn/v1/rerank）");
+            }
+
+            var requestBody = new
+            {
+                model = modelName,
+                query = query,
+                documents = documents.ToArray(),
+                top_n = topK,
+                return_documents = false
+            };
+
+            var json = JsonSerializer.Serialize(requestBody);
+            var request = new HttpRequestMessage(HttpMethod.Post, apiUrl)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("Authorization", $"Bearer {apiKey}");
+
+            var response = await _httpClient.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+
+            var responseJson = await response.Content.ReadAsStringAsync();
+            OpenAIRerankResponse? result;
+            try
+            {
+                result = JsonSerializer.Deserialize<OpenAIRerankResponse>(responseJson);
+            }
+            catch (JsonException ex)
+            {
+                throw new Exception($"OpenAI 兼容 Rerank 响应解析失败: {ex.Message}\n原始响应: {responseJson.Substring(0, Math.Min(300, responseJson.Length))}");
+            }
+
+            if (result?.Results == null || result.Results.Length == 0)
+            {
+                throw new Exception("OpenAI 兼容 Rerank 返回的排序结果为空");
+            }
+
+            return result.Results
+                .OrderByDescending(r => r.RelevanceScore)
+                .Take(topK)
+                .Select(r => new RerankResult
+                {
+                    Index = r.Index,
+                    Document = r.Index >= 0 && r.Index < documents.Count ? documents[r.Index] : "",
                     Score = (float)r.RelevanceScore
                 })
                 .ToList();
@@ -370,4 +439,35 @@ namespace RagSystem.Rerank
     }
 
     #endregion
+
+    // OpenAI 兼容 Rerank 响应（硅基流动 / Cohere / Jina 等）
+    public class OpenAIRerankResponse
+    {
+        [JsonPropertyName("id")]
+        public string? Id { get; set; }
+
+        [JsonPropertyName("model")]
+        public string? Model { get; set; }
+
+        [JsonPropertyName("usage")]
+        public OpenAIRerankUsage? Usage { get; set; }
+
+        [JsonPropertyName("results")]
+        public OpenAIRerankItem[]? Results { get; set; }
+    }
+
+    public class OpenAIRerankItem
+    {
+        [JsonPropertyName("index")]
+        public int Index { get; set; }
+
+        [JsonPropertyName("relevance_score")]
+        public double RelevanceScore { get; set; }
+    }
+
+    public class OpenAIRerankUsage
+    {
+        [JsonPropertyName("total_tokens")]
+        public int TotalTokens { get; set; }
+    }
 }

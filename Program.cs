@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
@@ -22,6 +23,12 @@ using RagSystem.Search;
 
 namespace rag库
 {
+    // 编译时信息（用于 /api/version 端点）
+    // BuildInfo 实际定义在 Properties/BuildInfo.cs（由 csproj 的 InjectBuildInfo 目标在编译前生成）
+    internal static partial class BuildInfo
+    {
+    }
+
     internal class Program
     {
         static async Task Main(string[] args)
@@ -181,7 +188,28 @@ namespace rag库
             _ = StartBackupScheduler();
 
             // 10. 启动 WebSocket 服务
-            await WsServer.Instance.StartAsync();
+            try
+            {
+                await WsServer.Instance.StartAsync();
+            }
+            catch (SocketException ex)
+            {
+                Console.WriteLine($"[FATAL] WebSocket 服务启动失败: {ex.Message}");
+                Console.WriteLine("[HINT]  可能原因：");
+                Console.WriteLine("       1. RAG_WS_PORT 端口被其它进程占用（用 netstat -ano | findstr <port> 查占用）");
+                Console.WriteLine("       2. RAG_WS_IP=0.0.0.0 但当前用户无 bind 权限");
+                Console.WriteLine("       3. 配置文件中 service.ws_port / service.ws_ip 与环境变量冲突");
+                Console.WriteLine("[HINT]  修改 config.json 后重试，或临时禁用网络驱动后启动");
+                return;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[FATAL] 启动异常: {ex.GetType().Name}: {ex.Message}");
+                Console.WriteLine($"[HINT] 详细堆栈:");
+                Console.WriteLine(ex.StackTrace);
+                Console.WriteLine("[HINT] 如 embedding/rerank 错误，请检查 /api/config 中的 RAG_EMBEDDING_* 参数是否正确");
+                return;
+            }
 
             // 9. 主线程保持运行，输入 quit 可退出
             Console.WriteLine("输入 quit 退出程序...");
@@ -516,6 +544,136 @@ namespace rag库
         /// </summary>
         private static void RegisterIngestActions()
         {
+            // === 别名：前端 webui 调用的别名（指向标准 action）===
+
+            // ingest_text → ingest（前端 webui.html submitIngestText 用）
+            WsServer.Instance.Router.Register("ingest_text", async (request, client) =>
+            {
+                Console.WriteLine("[Action] ingest_text → alias to ingest");
+                var fakeReq = new RagSystem.Ws.WsRequest
+                {
+                    Action = "ingest",
+                    Data = request.Data,
+                    RequestId = request.RequestId
+                };
+                return await (await Task.FromResult(RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var h) ? h! : (req, c) => Task.FromResult(new WsResponse { Type = "error", Message = "ingest handler missing" })))(fakeReq, client);
+            });
+
+            // ingest_file → ingest（前端 webui.html submitIngestFiles 用，逐条走 ingest）
+            WsServer.Instance.Router.Register("ingest_file", async (request, client) =>
+            {
+                Console.WriteLine("[Action] ingest_file → alias to ingest");
+                // 兼容两种字段名
+                if (request.Data.HasValue && !request.Data.Value.TryGetProperty("text", out _) &&
+                    request.Data.Value.TryGetProperty("content", out var contentEl))
+                {
+                    var d = request.Data.Value;
+                    using var doc = System.Text.Json.JsonDocument.Parse(d.GetRawText());
+                    var dict = new Dictionary<string, object?>();
+                    foreach (var p in doc.RootElement.EnumerateObject()) dict[p.Name] = p.Value.Clone();
+                    dict["text"] = contentEl.GetString() ?? "";
+                    var json = System.Text.Json.JsonSerializer.Serialize(dict);
+                    var newDoc = System.Text.Json.JsonDocument.Parse(json);
+                    var fakeReq = new RagSystem.Ws.WsRequest
+                    {
+                        Action = "ingest",
+                        Data = newDoc.RootElement,
+                        RequestId = request.RequestId
+                    };
+                    if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var h) && h != null)
+                        return await h(fakeReq, client);
+                }
+                var fallback = new RagSystem.Ws.WsRequest { Action = "ingest", Data = request.Data, RequestId = request.RequestId };
+                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var hf) && hf != null)
+                    return await hf(fallback, client);
+                return new WsResponse { Type = "error", Message = "ingest handler missing" };
+            });
+
+            // ingest_files → ingest_batch（前端监听器看到的旧名字）
+            WsServer.Instance.Router.Register("ingest_files", async (request, client) =>
+            {
+                Console.WriteLine("[Action] ingest_files → alias to ingest_batch");
+                var fakeReq = new RagSystem.Ws.WsRequest
+                {
+                    Action = "ingest_batch",
+                    Data = request.Data,
+                    RequestId = request.RequestId
+                };
+                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest_batch", out var h) && h != null)
+                    return await h(fakeReq, client);
+                return new WsResponse { Type = "error", Message = "ingest_batch handler missing" };
+            });
+
+            // extract_keywords → keyword_search + extract_only=true
+            WsServer.Instance.Router.Register("extract_keywords", async (request, client) =>
+            {
+                Console.WriteLine("[Action] extract_keywords → alias to keyword_search(extract_only=true)");
+                // 复制 data 并强制 extract_only=true；同时兼容前端传入的 text 字段
+                System.Text.Json.JsonElement newData;
+                if (request.Data.HasValue)
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(request.Data.Value.GetRawText());
+                    var dict = new Dictionary<string, System.Text.Json.JsonElement>();
+                    foreach (var p in doc.RootElement.EnumerateObject()) dict[p.Name] = p.Value.Clone();
+                    var merged = new Dictionary<string, object>();
+                    foreach (var kv in dict) merged[kv.Key] = (object)kv.Value;
+                    // 前端传 text 时，把它当 query
+                    if (!merged.ContainsKey("query") && merged.TryGetValue("text", out var textVal) && textVal is System.Text.Json.JsonElement textEl && textEl.ValueKind == System.Text.Json.JsonValueKind.String)
+                    {
+                        merged["query"] = textEl.GetString() ?? "";
+                    }
+                    merged["extract_only"] = true;
+                    var newJson = System.Text.Json.JsonSerializer.Serialize(merged);
+                    newData = System.Text.Json.JsonDocument.Parse(newJson).RootElement;
+                }
+                else
+                {
+                    newData = System.Text.Json.JsonDocument.Parse("{\"query\":\"\",\"extract_only\":true}").RootElement;
+                }
+                var fakeReq = new RagSystem.Ws.WsRequest { Action = "keyword_search", Data = newData, RequestId = request.RequestId };
+                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("keyword_search", out var h) && h != null)
+                {
+                    var resp = await h(fakeReq, client);
+                    // 把 data.keywords 提取出来放在顶层（前端监听器 1493 行期望 data.keywords）
+                    if (resp.Data != null)
+                    {
+                        try
+                        {
+                            var respJson = System.Text.Json.JsonSerializer.Serialize(resp.Data);
+                            using var respDoc = System.Text.Json.JsonDocument.Parse(respJson);
+                            if (respDoc.RootElement.TryGetProperty("keywords", out var kws))
+                            {
+                                var kwsList = System.Text.Json.JsonSerializer.Deserialize<List<string>>(kws.GetRawText()) ?? new List<string>();
+                                resp.Data = new { keywords = kwsList, query = respDoc.RootElement.TryGetProperty("query", out var q) ? q.GetString() : "" };
+                            }
+                        }
+                        catch { }
+                    }
+                    return resp;
+                }
+                return new WsResponse { Type = "error", Message = "keyword_search handler missing" };
+            });
+
+            // parse_and_ingest → file_ingest（前端监听器看到的旧名字）
+            WsServer.Instance.Router.Register("parse_and_ingest", async (request, client) =>
+            {
+                Console.WriteLine("[Action] parse_and_ingest → alias to file_ingest");
+                var fakeReq = new RagSystem.Ws.WsRequest { Action = "file_ingest", Data = request.Data, RequestId = request.RequestId };
+                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("file_ingest", out var h) && h != null)
+                    return await h(fakeReq, client);
+                return new WsResponse { Type = "error", Message = "file_ingest handler missing" };
+            });
+
+            // delete_entry → db_delete_entry
+            WsServer.Instance.Router.Register("delete_entry", async (request, client) =>
+            {
+                Console.WriteLine("[Action] delete_entry → alias to db_delete_entry");
+                var fakeReq = new RagSystem.Ws.WsRequest { Action = "db_delete_entry", Data = request.Data, RequestId = request.RequestId };
+                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("db_delete_entry", out var h) && h != null)
+                    return await h(fakeReq, client);
+                return new WsResponse { Type = "error", Message = "db_delete_entry handler missing" };
+            });
+
             // ingest: 单条文本入库（自动分块）
             WsServer.Instance.Router.Register("ingest", async (request, client) =>
             {
@@ -558,6 +716,32 @@ namespace rag库
 
                 Console.WriteLine($"[Action] ingest: 文本入库 (kb={kbId}, 长度={text.Length}, 来源={source}, tags={tags?.Count ?? 0}, chunk_size={chunkSize}, chunk_overlap={chunkOverlap})");
                 await client.SendProgressAsync("ingest", $"开始入库，文本长度: {text.Length}");
+
+                // 检查 embedding 指纹冲突：换模型会导致旧数据无法检索
+                if (request.Data?.TryGetProperty("force", out var forceEl) != true || !forceEl.GetBoolean())
+                {
+                    var testVec = await EmbeddingService.Instance.GetEmbeddingAsync("__rag_fingerprint_probe__");
+                    var curProv = ConfigManager.GetEnv("RAG_EMBEDDING_PROVIDER", "ollama");
+                    var curModel = ConfigManager.GetEnv("RAG_EMBEDDING_MODEL_NAME", "");
+                    var fpOk = KnowledgeBaseManager.Instance.TrySetEmbeddingFingerprint(kbId, curProv, curModel, testVec.Length);
+                    if (!fpOk)
+                    {
+                        var (oldP, oldM, oldD) = KnowledgeBaseManager.Instance.GetEmbeddingFingerprint(kbId);
+                        return new WsResponse
+                        {
+                            Type = "error",
+                            Message = $"知识库 {kbId} 已用 [{oldP}/{oldM}/{oldD}维]，与当前 [{curProv}/{curModel}/{testVec.Length}维] 不匹配。" +
+                                      $"若要换模型，请新建库或在调用时加 force=true 并配合重建库操作。",
+                            Data = new
+                            {
+                                error_code = "EMBEDDING_MISMATCH",
+                                old_provider = oldP, old_model = oldM, old_dim = oldD,
+                                new_provider = curProv, new_model = curModel, new_dim = testVec.Length,
+                                kb_id = kbId
+                            }
+                        };
+                    }
+                }
 
                 try
                 {

@@ -239,6 +239,76 @@ namespace RagSystem.KB
         }
 
         /// <summary>
+        /// 记录知识库的 embedding 指纹（首次入库时调用）。
+        /// 若已经记录过不同维度的指纹，会返回 false 表示冲突，调用方应拒绝写入。
+        /// </summary>
+        /// <returns>true: 记录成功 / null 表示首次写入；false: 维度冲突拒绝写入</returns>
+        public bool TrySetEmbeddingFingerprint(string kbId, string provider, string model, int dimension)
+        {
+            lock (_lock)
+            {
+                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (kb == null) return false;
+
+                // 首次记录
+                if (string.IsNullOrEmpty(kb.EmbeddingProvider))
+                {
+                    kb.EmbeddingProvider = provider;
+                    kb.EmbeddingModel = model;
+                    kb.EmbeddingDimension = dimension;
+                    kb.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                    SaveMeta();
+                    CuteLog.WriteLine($"[KB] {kbId} 首次记录 embedding 指纹: provider={provider}, model={model}, dim={dimension}");
+                    return true;
+                }
+
+                // 已记录过——比对维度（最关键）和模型名
+                if (kb.EmbeddingDimension == dimension && kb.EmbeddingModel == model && kb.EmbeddingProvider == provider)
+                {
+                    return true;  // 一致，放行
+                }
+
+                // 冲突！返回 false，调用方需告知用户
+                CuteLog.WriteLine($"[KB] ⚠ {kbId} embedding 指纹冲突: 现有=[{kb.EmbeddingProvider}/{kb.EmbeddingModel}/{kb.EmbeddingDimension}] vs 新=[{provider}/{model}/{dimension}]");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 强制重置 embedding 指纹（用于「重建库」操作）。
+        /// 会先返回旧指纹信息，调用方需提示用户「旧数据将无法再用此指纹检索」。
+        /// </summary>
+        public (string? oldProvider, string? oldModel, int? oldDim) ResetEmbeddingFingerprint(string kbId)
+        {
+            lock (_lock)
+            {
+                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (kb == null) return (null, null, null);
+                var old = (kb.EmbeddingProvider, kb.EmbeddingModel, kb.EmbeddingDimension);
+                kb.EmbeddingProvider = null;
+                kb.EmbeddingModel = null;
+                kb.EmbeddingDimension = null;
+                kb.UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                SaveMeta();
+                CuteLog.WriteLine($"[KB] {kbId} embedding 指纹已重置（旧值: provider={old.Item1}, model={old.Item2}, dim={old.Item3}）");
+                return old;
+            }
+        }
+
+        /// <summary>
+        /// 获取知识库的 embedding 指纹信息
+        /// </summary>
+        public (string? provider, string? model, int? dim) GetEmbeddingFingerprint(string kbId)
+        {
+            lock (_lock)
+            {
+                var kb = _meta?.KnowledgeBases?.FirstOrDefault(k => k.Id == kbId);
+                if (kb == null) return (null, null, null);
+                return (kb.EmbeddingProvider, kb.EmbeddingModel, kb.EmbeddingDimension);
+            }
+        }
+
+        /// <summary>
         /// 删除知识库
         /// </summary>
         public bool DeleteKnowledgeBase(string kbId)
@@ -409,6 +479,18 @@ namespace RagSystem.KB
 
         [JsonPropertyName("is_default")]
         public bool IsDefault { get; set; }
+
+        // ============ Embedding 指纹（用于换模型时检测冲突）============
+        // 首次入库时记录使用的 embedding provider + model + dimension
+        // 之后任何写入/查询都会比对指纹，不一致时拒绝或跳过旧数据
+        [JsonPropertyName("embedding_provider")]
+        public string? EmbeddingProvider { get; set; }
+
+        [JsonPropertyName("embedding_model")]
+        public string? EmbeddingModel { get; set; }
+
+        [JsonPropertyName("embedding_dimension")]
+        public int? EmbeddingDimension { get; set; }
     }
 
     #endregion

@@ -1471,6 +1471,10 @@ function handleWsMessage(msg) {
     if (msg.action === 'recall_stats' && msg.data) renderRecallStats(msg.data);
     if (msg.action === 'thread_status' && msg.data) renderThreadStatus(msg.data);
     if (msg.action === 'list_kb_contents' && msg.data) renderBrowseList(msg.data);
+    // 后端 < v1.3 没有 list_kb_contents：显示升级提示而不是裸错误
+    if (msg.action === 'list_kb_contents' && msg.type === 'error' && (msg.message || '').includes('未知操作')) {
+      renderBrowseUnavailable(msg.message);
+    }
     if (msg.action === 'kb_list' && msg.data) {
       const kbs = msg.data.knowledge_bases || msg.data || [];
       renderKbList(kbs);
@@ -1548,14 +1552,55 @@ async function refreshStatus() {
 async function loadKnowledgeBases() {
   try {
     const r = await fetch('/api/kb/list', { headers: { 'Authorization': 'Bearer ' + authToken } });
-    if (!r.ok) return;
-    const d = await r.json();
-    const kbs = d.knowledge_bases || d || [];
-    renderKbList(kbs);
-    updateKbSelectors(kbs);
-    animateCounter(document.getElementById('ovKbCount'), kbs.length);
+    if (r.ok) {
+      const d = await r.json();
+      const kbs = d.knowledge_bases || d || [];
+      renderKbList(kbs);
+      updateKbSelectors(kbs);
+      animateCounter(document.getElementById('ovKbCount'), kbs.length);
+      return;
+    }
+    // HTTP 404 → 降级到 WS action（兼容老后端）
+    if (r.status === 404) {
+      await _loadKnowledgeBasesViaWS();
+      return;
+    }
   } catch (e) {
     showToast('加载知识库列表失败: ' + e.message, 'error');
+  }
+}
+
+// 老后端没有 /api/kb/list（HTTP），但有 WS action kb_list
+async function _loadKnowledgeBasesViaWS() {
+  try {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast('WS 未连接，无法获取知识库列表（请升级 NAS 端后端到 v1.3）', 'warn');
+      return;
+    }
+    const reqId = 'kblist_' + Date.now();
+    const handler = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.request_id !== reqId) return;
+        ws.removeEventListener('message', handler);
+        if (msg.type === 'response' && msg.data) {
+          const kbs = msg.data.knowledge_bases || msg.data || [];
+          renderKbList(kbs);
+          updateKbSelectors(kbs);
+          animateCounter(document.getElementById('ovKbCount'), kbs.length);
+        } else {
+          showToast('WS kb_list 失败: ' + (msg.message || '未知错误') + '（请升级 NAS 端后端到 v1.3）', 'error');
+        }
+      } catch {}
+    };
+    ws.addEventListener('message', handler);
+    ws.send(JSON.stringify({ action: 'kb_list', request_id: reqId }));
+    // 5 秒超时
+    setTimeout(() => {
+      ws.removeEventListener('message', handler);
+    }, 5000);
+  } catch (e) {
+    showToast('WS 加载失败: ' + e.message, 'error');
   }
 }
 
@@ -1780,6 +1825,30 @@ function loadBrowseList(page) {
 
 function changeBrowsePageSize() { browseCurrentPage = 1; loadBrowseList(); }
 function goBrowsePage(p) { if (p < 1 || p > browseTotalPages) return; browseCurrentPage = p; loadBrowseList(p); }
+
+function renderBrowseUnavailable(diagMsg) {
+  document.getElementById('browseCard').style.display = '';
+  document.getElementById('browseCount').textContent = '';
+  const list = document.getElementById('browseList');
+  const pager = document.getElementById('browsePager');
+  pager.innerHTML = '';
+  list.innerHTML =
+    '<div class="empty-state" style="color:var(--text-dim);max-width:540px;margin:24px auto;">' +
+      '<div class="icon" style="font-size:42px;">⚠️</div>' +
+      '<p style="margin-top:8px;font-size:15px;color:var(--gold);">数据浏览功能需要 NAS 后端 ≥ v1.3</p>' +
+      '<p style="font-size:12px;margin-top:6px;line-height:1.6;">当前 NAS 上的 c_rag_server 是旧版（无 list_kb_contents action）。<br>' +
+        '请升级 c_rag_server 后刷新页面：</p>' +
+      '<div style="background:var(--bg-2);padding:10px 14px;border-radius:6px;text-align:left;font-family:Consolas,Monaco,monospace;font-size:11px;line-height:1.7;margin-top:14px;color:var(--cyan);">' +
+        '# SSH 进 NAS<br>' +
+        'pkill c_rag_server<br>' +
+        'cp /path/to/old/c_rag_server /path/to/old/c_rag_server.bak<br>' +
+        '# 覆盖新版（github_release/v1.3/rag库_v1.3_linux-x64.tar.gz）<br>' +
+        'cd /path/to/rag && nohup ./c_rag_server > rag.log 2>&1 &' +
+      '</div>' +
+      '<p style="font-size:11px;color:var(--text-faint);margin-top:10px;">诊断: ' + escHtml(diagMsg) + '</p>' +
+      '<button class="btn btn-ghost" onclick="loadBrowseList()" style="margin-top:14px;">🔄 重试（已升级后点这个）</button>' +
+    '</div>';
+}
 
 function renderBrowseList(data) {
   document.getElementById('browseCard').style.display = '';
@@ -2082,16 +2151,65 @@ async function loadEnvConfig() {
     const r = await fetch('/api/config', { headers: { 'Authorization': 'Bearer ' + authToken } });
     if (!r.ok) return;
     const d = await r.json();
-    const descs = d.envDescriptions || [];
-    window._envDesc = descs;
+    window._envDesc = d.envDescriptions || [];
+    window._envCurrent = d.config || {};   // 保存后端当前值，用于预填
     renderEnvConfig();
   } catch (e) {}
+}
+
+// RAG_* → model/service/webui 路径（与后端 ApplyEnvConfigMap 分组规则一致）
+function _envKeyToConfigPath(ragKey) {
+  var lower = ragKey.toLowerCase();
+  if (lower === 'rag_embedding_provider') return ['model','embedding_provider'];
+  if (lower === 'rag_embedding_api_url')  return ['model','embedding_api_url'];
+  if (lower === 'rag_embedding_api_key')  return ['model','embedding_api_key'];
+  if (lower === 'rag_embedding_model_name') return ['model','embedding_model_name'];
+  if (lower === 'rag_rerank_provider')    return ['model','rerank_provider'];
+  if (lower === 'rag_rerank_api_url')     return ['model','rerank_api_url'];
+  if (lower === 'rag_rerank_api_key')     return ['model','rerank_api_key'];
+  if (lower === 'rag_rerank_model_name')  return ['model','rerank_model_name'];
+  if (lower === 'rag_ws_ip')              return ['service','ws_ip'];
+  if (lower === 'rag_ws_port')            return ['service','ws_port'];
+  if (lower === 'rag_backup_interval_hours') return ['service','backup_interval_hours'];
+  if (lower === 'rag_vector_db_shard_threshold') return ['service','vector_db_shard_threshold'];
+  if (lower === 'rag_recall_top_k')       return ['service','recall_top_k'];
+  if (lower === 'rag_recall_temperature') return ['service','recall_temperature'];
+  if (lower === 'rag_recall_similarity_threshold') return ['service','recall_similarity_threshold'];
+  if (lower === 'rag_chunk_size')         return ['service','chunk_size'];
+  if (lower === 'rag_chunk_overlap')      return ['service','chunk_overlap'];
+  if (lower === 'rag_alist_api_url')      return ['service','alist_api_url'];
+  if (lower === 'rag_alist_token')        return ['service','alist_token'];
+  if (lower === 'rag_alist_username')     return ['service','alist_username'];
+  if (lower === 'rag_alist_password')     return ['service','alist_password'];
+  if (lower === 'rag_alist_backup_storage_name')   return ['service','alist_backup_storage_name'];
+  if (lower === 'rag_alist_backup_remote_path')    return ['service','alist_backup_remote_path'];
+  if (lower === 'rag_alist_backup_interval_hours')  return ['service','alist_backup_interval_hours'];
+  return null;
+}
+
+// 从后端 config 对象里查找指定 RAG_* key 对应的当前值
+function _getCurrentEnvValue(ragKey) {
+  var cfg = window._envCurrent || {};
+  var path = _envKeyToConfigPath(ragKey);
+  if (!path) return '';
+  var obj = cfg[path[0]];
+  if (!obj) return '';
+  var val = obj[path[1]];
+  if (val === undefined || val === null) return '';
+  return String(val);
 }
 
 function renderEnvConfig() {
   const el = document.getElementById('envConfigContainer');
   const descs = window._envDesc || [];
   if (!descs.length) { el.innerHTML = '<div class="empty-state">暂无配置</div>'; return; }
+  // 渲染预设按钮（首次插入即可）
+  if (!document.getElementById('providerPresetsBox')) {
+    renderProviderPresets();
+    // 给刚才插入的 div 打标记防重复
+    var inserted = document.querySelector('#envConfigContainer').previousElementSibling;
+    if (inserted) inserted.id = 'providerPresetsBox';
+  }
   const groups = {};
   descs.forEach(d => {
     const g = d.group || '其他';
@@ -2103,28 +2221,58 @@ function renderEnvConfig() {
     return '<div class="card">' +
       '<h3><span class="dot" style="background:var(--gold)"></span>' + escHtml(g) + '</h3>' +
       items.map(function(d) {
+        // 当前后端值（如果存在），用于预填 + 高亮「已修改」
+        var curVal = _getCurrentEnvValue(d.key);
+        var hasValue = curVal !== '';
+        // 如果后端给了 options，渲染下拉框（避免用户填错 provider 名）
+        var inputHtml;
+        if (d.options && typeof d.options === 'string') {
+          var opts = d.options.split(',').map(function(o){return o.trim();}).filter(Boolean);
+          var selectOptions = opts.map(function(o){
+            var selected = (hasValue && o === curVal) || (!hasValue && d.default && o === d.default);
+            return '<option value="' + escAttr(o) + '"' + (selected ? ' selected' : '') + '>' + escHtml(o) + '</option>';
+          }).join('');
+          inputHtml = '<select class="inp" data-env="' + escAttr(d.key) + '"' + (hasValue ? ' data-current="' + escAttr(curVal) + '"' : '') + '>' + selectOptions + '</select>';
+        } else if (d.type === 'password') {
+          // 密码字段：只显示占位符「已设置」不显示真实值，避免被截图泄露
+          inputHtml = '<input class="inp" type="password" data-env="' + escAttr(d.key) + '" placeholder="' + escAttr(hasValue ? '••••••（已设置 ' + curVal.length + ' 字符）' : (d.default || '')) + '"' + (hasValue ? ' data-current="' + escAttr(curVal) + '"' : '') + ' />';
+        } else if (d.type === 'number') {
+          inputHtml = '<input class="inp" type="number" data-env="' + escAttr(d.key) + '" value="' + escAttr(curVal) + '" placeholder="' + escAttr(d.default || '') + '"' + (hasValue ? ' data-current="' + escAttr(curVal) + '"' : '') + ' />';
+        } else {
+          inputHtml = '<input class="inp" type="text" data-env="' + escAttr(d.key) + '" value="' + escAttr(curVal) + '" placeholder="' + escAttr(d.default || '') + '"' + (hasValue ? ' data-current="' + escAttr(curVal) + '"' : '') + ' />';
+        }
+        // 名称旁标记「●已配置」便于一眼看出哪些已生效
+        var nameSuffix = hasValue ? ' <span style="color:var(--cyan);font-size:10px;margin-left:6px;">● 已配置</span>' : '';
         return '<div class="env-row">' +
           '<div class="env-label">' +
-            '<div class="name">' + escHtml(d.key) + '</div>' +
+            '<div class="name">' + escHtml(d.key) + nameSuffix + '</div>' +
             '<div class="desc">' + escHtml(d.label || '') + ' — ' + escHtml(d.desc || '') + (d.default ? ' (默认: ' + escHtml(String(d.default)) + ')' : '') + '</div>' +
           '</div>' +
-          '<div class="env-value">' +
-            '<input class="inp" type="' + (d.type === 'password' ? 'password' : 'text') + '" data-env="' + escAttr(d.key) + '" placeholder="' + escAttr(d.default || '') + '" />' +
-          '</div>' +
+          '<div class="env-value">' + inputHtml + '</div>' +
         '</div>';
       }).join('') +
     '</div>';
-  }).join('') + '<div style="text-align:right;margin-top:8px;"><button class="btn btn-accent" onclick="saveEnvConfig()">💾 保存所有环境变量</button></div>';
+  }).join('') + '<div style="text-align:right;margin-top:8px;"><button class="btn btn-accent" onclick="saveEnvConfig()">💾 保存所有环境变量</button> <button class="btn btn-ghost" onclick="loadEnvConfig()" style="margin-left:8px;">🔄 重新加载</button></div>';
 }
 
 async function saveEnvConfig() {
   const inputs = document.querySelectorAll('#envConfigContainer .env-row .inp');
   const envConfig = {};
+  let dirtyCount = 0;
   inputs.forEach(inp => {
     const k = inp.getAttribute('data-env');
     const v = inp.value.trim();
-    if (v) envConfig[k] = v;
+    const cur = inp.getAttribute('data-current') || '';
+    // 跳过未填 + 跳过与当前值相同的（减少服务端无意义写入）
+    if (!v) return;
+    if (v === cur) return;
+    envConfig[k] = v;
+    dirtyCount++;
   });
+  if (dirtyCount === 0) {
+    showToast('没有需要更新的字段', 'warn');
+    return;
+  }
   try {
     const r = await fetch('/api/config', {
       method: 'POST',
@@ -2132,8 +2280,13 @@ async function saveEnvConfig() {
       body: JSON.stringify({ env_config: envConfig })
     });
     const d = await r.json();
-    if (r.ok) showToast(d.message || '已保存', 'success');
-    else showToast(d.error || '保存失败', 'error');
+    if (r.ok) {
+      showToast(d.message || ('已保存 ' + dirtyCount + ' 个字段'), 'success');
+      // 关键：保存后立刻重新拉取并重新渲染，让用户看到生效结果
+      await loadEnvConfig();
+    } else {
+      showToast(d.error || '保存失败', 'error');
+    }
   } catch (e) {
     showToast('保存异常: ' + e.message, 'error');
   }
@@ -2142,15 +2295,76 @@ async function saveEnvConfig() {
 /* ============================================================
    文档
    ============================================================ */
+
+// 一键应用 provider 预设：自动填 URL 和 model
+function applyProviderPreset(kind, scope) {
+  // kind: embedding | rerank
+  // scope: ollama | bailian | siliconflow | openai | cohere
+  var presets = {
+    'embedding': {
+      'ollama':      { url: 'http://127.0.0.1:11434/api/embeddings', model: 'nomic-embed-text' },
+      'bailian':     { url: 'https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding', model: 'text-embedding-v3' },
+      'siliconflow': { url: 'https://api.siliconflow.cn/v1/embeddings', model: 'BAAI/bge-m3' },
+      'openai':      { url: 'https://api.openai.com/v1/embeddings', model: 'text-embedding-3-small' }
+    },
+    'rerank': {
+      'ollama':      { url: 'http://127.0.0.1:11434/api/rerank', model: 'ms-marco-MiniLM-L-6-v2' },
+      'bailian':     { url: 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank', model: 'gte-rerank' },
+      'siliconflow': { url: 'https://api.siliconflow.cn/v1/rerank', model: 'BAAI/bge-reranker-v2-m3' },
+      'cohere':      { url: 'https://api.cohere.ai/v1/rerank', model: 'rerank-multilingual-v3.0' },
+      'openai':      { url: 'https://api.openai.com/v1/rerank', model: 'rerank-multilingual-v3.0' }
+    }
+  };
+  var p = (presets[kind] || {})[scope];
+  if (!p) return;
+  var prefix = kind === 'embedding' ? 'RAG_EMBEDDING_' : 'RAG_RERANK_';
+  var urlInput = document.querySelector('[data-env="' + prefix + 'API_URL"]');
+  var modelInput = document.querySelector('[data-env="' + prefix + 'MODEL_NAME"]');
+  if (urlInput)   { urlInput.value   = p.url;   urlInput.dispatchEvent(new Event('change')); }
+  if (modelInput) { modelInput.value = p.model; modelInput.dispatchEvent(new Event('change')); }
+  showToast('已应用 ' + scope + ' 预设（请填 API Key 后保存）', 'success');
+}
+
+// 渲染 provider 预设按钮栏（嵌入 / 重排序 各一组）
+function renderProviderPresets() {
+  var html = '' +
+    '<div class="card" style="margin-bottom:14px;">' +
+    '  <h3><span class="dot" style="background:var(--cyan)"></span>🚀 一键预设（Provider Presets）</h3>' +
+    '  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">' +
+    '    <span style="color:var(--text-dim);font-size:11px;line-height:28px;margin-right:6px;">词嵌入:</span>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'embedding\',\'ollama\')">Ollama</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'embedding\',\'bailian\')">阿里云百炼</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'embedding\',\'siliconflow\')">硅基流动</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'embedding\',\'openai\')">OpenAI</button>' +
+    '  </div>' +
+    '  <div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+    '    <span style="color:var(--text-dim);font-size:11px;line-height:28px;margin-right:6px;">重排序:</span>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'rerank\',\'ollama\')">Ollama</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'rerank\',\'bailian\')">阿里云百炼</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'rerank\',\'siliconflow\')">硅基流动</button>' +
+    '    <button class="btn btn-ghost btn-sm" onclick="applyProviderPreset(\'rerank\',\'cohere\')">Cohere</button>' +
+    '  </div>' +
+    '  <div style="color:var(--text-faint);font-size:11px;margin-top:8px;">点击预设按钮自动填入 URL 和 Model（API Key 仍需手动填）</div>' +
+    '</div>';
+  var el = document.getElementById('envConfigContainer');
+  if (el) el.insertAdjacentHTML('beforebegin', html);
+}
 async function loadDocList() {
   try {
     const r = await fetch('/api/docs', { headers: { 'Authorization': 'Bearer ' + authToken } });
-    if (!r.ok) return;
-    const d = await r.json();
-    const docs = d.docs || [];
-    const el = document.getElementById('docList');
-    if (!docs.length) { el.innerHTML = '<div class="empty-state">暂无文档</div>'; return; }
-    el.innerHTML = docs.map(name => '<button class="btn btn-ghost" onclick="loadDoc(\'' + escAttr(name) + '\', this)">📄 ' + escHtml(name) + '</button>').join('');
+    if (r.ok) {
+      const d = await r.json();
+      const docs = d.docs || [];
+      const el = document.getElementById('docList');
+      if (!docs.length) { el.innerHTML = '<div class="empty-state">暂无文档</div>'; return; }
+      el.innerHTML = docs.map(name => '<button class="btn btn-ghost" onclick="loadDoc(\'' + escAttr(name) + '\', this)">📄 ' + escHtml(name) + '</button>').join('');
+      return;
+    }
+    // 404：老后端不支持文档浏览（文档 API 是 v1.3 新增）
+    if (r.status === 404) {
+      const el = document.getElementById('docList');
+      if (el) el.innerHTML = '<div class="empty-state" style="color:var(--text-faint);"><div class="icon">📄</div><p>文档浏览功能需要 NAS 后端 ≥ v1.3</p><p style="font-size:11px;margin-top:8px;">请升级 c_rag_server 后刷新</p></div>';
+    }
   } catch (e) {}
 }
 
