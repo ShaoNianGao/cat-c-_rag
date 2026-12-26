@@ -449,7 +449,8 @@ namespace RagSystem.FTS
         private Dictionary<string, int> ReadPostingsAt(long offset)
         {
             var result = new Dictionary<string, int>();
-            using var fs = new FileStream(_postingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            // 允许其他线程在读取期间原子替换该文件（File.Replace 需要删除共享）
+            using var fs = new FileStream(_postingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
             fs.Seek(offset, SeekOrigin.Begin);
@@ -517,31 +518,31 @@ namespace RagSystem.FTS
             List<string> termsToRemove)
         {
             var removeSet = new HashSet<string>(termsToRemove);
-            string tmpPath = _postingsPath + ".tmp";
+
+            // v1.1 修复：原实现用固定临时文件名、以 FileShare.None 打开，并且在文件流尚未关闭时就移动它，
+            // 在 Windows 上必然抛“文件正被另一进程使用”，导致删除条目失败。
+            // 改为与新增路径一致：唯一临时文件 → 写完并关闭 → 带重试的原子替换。
+            string tmpPath = _postingsPath + ".tmp_" + Guid.NewGuid().ToString("N");
+            string backupPath = _postingsPath + ".bak_" + Guid.NewGuid().ToString("N");
             var newOffsets = new Dictionary<string, long>();
 
-            using var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            using var bw = new BinaryWriter(fs, Encoding.UTF8, false);
-
-            foreach (var (term, offset) in _termOffsets!)
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8, false))
             {
-                if (removeSet.Contains(term)) continue;
+                foreach (var (term, offset) in _termOffsets!)
+                {
+                    if (removeSet.Contains(term)) continue;
 
-                if (termsToUpdate.TryGetValue(term, out var updatedPostings))
-                {
-                    newOffsets[term] = fs.Position;
-                    bw.Write(updatedPostings.Count);
-                    foreach (var (docId, freq) in updatedPostings)
+                    Dictionary<string, int> postings;
+                    if (termsToUpdate.TryGetValue(term, out var updatedPostings))
                     {
-                        byte[] idBytes = Encoding.UTF8.GetBytes(docId);
-                        bw.Write(idBytes.Length);
-                        bw.Write(idBytes);
-                        bw.Write(freq);
+                        postings = updatedPostings;
                     }
-                }
-                else
-                {
-                    var postings = ReadPostingsAt(offset);
+                    else
+                    {
+                        postings = ReadPostingsAt(offset);
+                    }
+
                     newOffsets[term] = fs.Position;
                     bw.Write(postings.Count);
                     foreach (var (docId, freq) in postings)
@@ -552,13 +553,12 @@ namespace RagSystem.FTS
                         bw.Write(freq);
                     }
                 }
+
+                bw.Flush();
+                fs.Flush(true);
             }
 
-            bw.Flush();
-            fs.Flush();
-
-            File.Delete(_postingsPath);
-            File.Move(tmpPath, _postingsPath);
+            ReplacePostingsFileWithRetry(tmpPath, backupPath);
 
             _termOffsets = newOffsets;
         }

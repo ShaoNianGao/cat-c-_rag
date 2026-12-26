@@ -7,6 +7,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using RagSystem;
 using RagSystem.Shard;
 
 namespace rag库
@@ -36,22 +37,22 @@ namespace rag库
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Test] 清理测试目录失败: {ex.Message}");
+                RagLog.WriteLine($"[Test] 清理测试目录失败: {ex.Message}");
                 return;
             }
 
-            Console.WriteLine($"[Test] 测试目录: {testDir}");
+            RagLog.WriteLine($"[Test] 测试目录: {testDir}");
             if (noBackup)
-                Console.WriteLine("[Test] 备份模式: 不运行备份（仅测试并发写入）");
+                RagLog.WriteLine("[Test] 备份模式: 不运行备份（仅测试并发写入）");
             else
-                Console.WriteLine($"[Test] 备份模式: {(legacyBackup ? "旧方式直接压缩（模拟问题）" : "快照复制（修复后）")}");
+                RagLog.WriteLine($"[Test] 备份模式: {(legacyBackup ? "旧方式直接压缩（模拟问题）" : "快照复制（修复后）")}");
 
             var manager = new ShardManager(testDir);
             manager.Initialize();
             string shardId = manager.GetOrCreateActiveShard().Id;
 
             // 预检：单线程写入一次，确认基本写入功能正常
-            Console.WriteLine("[Test] 预检：单线程写入 1 条...");
+            RagLog.WriteLine("[Test] 预检：单线程写入 1 条...");
             try
             {
                 var precheckItems = new List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)>
@@ -59,12 +60,12 @@ namespace rag库
                     (new float[384], "precheck", "test", "precheck", new List<string> { "test" }, 0, 1)
                 };
                 var ids = await manager.AddEntriesExAsync(shardId, precheckItems);
-                Console.WriteLine($"[Test] 预检成功: {ids.Count} 条，id={ids.FirstOrDefault()}");
+                RagLog.WriteLine($"[Test] 预检成功: {ids.Count} 条，id={ids.FirstOrDefault()}");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Test] 预检失败: {ex.GetType().Name}: {ex.Message}");
-                Console.WriteLine(ex.StackTrace);
+                RagLog.WriteLine($"[Test] 预检失败: {ex.GetType().Name}: {ex.Message}");
+                RagLog.WriteLine(ex.StackTrace ?? "");
                 return;
             }
 
@@ -103,12 +104,12 @@ namespace rag库
                         {
                             await manager.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[Test] 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[Test] 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[Test] 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[Test] 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
 
                         await Task.Delay(Random.Shared.Next(50, 200));
@@ -136,12 +137,12 @@ namespace rag库
                                 await SnapshotCompressAsync(testDir);
 
                             Interlocked.Increment(ref backupCount);
-                            Console.WriteLine($"[Test] 备份完成: round {i + 1}/{backupRounds}");
+                            RagLog.WriteLine($"[Test] 备份完成: round {i + 1}/{backupRounds}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref backupFailCount);
-                            Console.WriteLine($"[Test] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
+                            RagLog.WriteLine($"[Test] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
                         }
 
                         await Task.Delay(Random.Shared.Next(100, 500));
@@ -154,20 +155,20 @@ namespace rag库
 
             stopwatch.Stop();
 
-            Console.WriteLine("\n========== 并发写入测试结果 ==========");
-            Console.WriteLine($"总写入任务数: {writeTasks * writesPerTask}");
-            Console.WriteLine($"成功: {successCount}");
-            Console.WriteLine($"失败: {failCount}");
-            Console.WriteLine($"备份次数: {backupCount}");
-            Console.WriteLine($"备份失败: {backupFailCount}");
-            Console.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
-            Console.WriteLine($"成功率: {(successCount * 100.0 / (writeTasks * writesPerTask)):F2}%");
-            Console.WriteLine("=====================================\n");
+            RagLog.WriteLine("\n========== 并发写入测试结果 ==========");
+            RagLog.WriteLine($"总写入任务数: {writeTasks * writesPerTask}");
+            RagLog.WriteLine($"成功: {successCount}");
+            RagLog.WriteLine($"失败: {failCount}");
+            RagLog.WriteLine($"备份次数: {backupCount}");
+            RagLog.WriteLine($"备份失败: {backupFailCount}");
+            RagLog.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
+            RagLog.WriteLine($"成功率: {(successCount * 100.0 / (writeTasks * writesPerTask)):F2}%");
+            RagLog.WriteLine("=====================================\n");
 
             if (failCount == 0)
-                Console.WriteLine("[Test] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
+                RagLog.WriteLine("[Test] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
             else
-                Console.WriteLine("[Test] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
+                RagLog.WriteLine("[Test] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
 
             // 清理测试目录
             try
@@ -273,12 +274,12 @@ namespace rag库
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[RealisticTest] 清理测试目录失败: {ex.Message}");
+                RagLog.WriteLine($"[RealisticTest] 清理测试目录失败: {ex.Message}");
                 return;
             }
 
-            Console.WriteLine($"[RealisticTest] 测试目录: {testDir}");
-            Console.WriteLine("[RealisticTest] 模式: 预填充 + 并发读写 + 快照备份");
+            RagLog.WriteLine($"[RealisticTest] 测试目录: {testDir}");
+            RagLog.WriteLine("[RealisticTest] 模式: 预填充 + 并发读写 + 快照备份");
 
             var manager = new ShardManager(testDir);
             manager.Initialize();
@@ -287,7 +288,7 @@ namespace rag库
             // 预填充：模拟一个已有大量数据的分片
             int preloadCount = 2000;
             int vectorDim = 384;
-            Console.WriteLine($"[RealisticTest] 预填充 {preloadCount} 条记录...");
+            RagLog.WriteLine($"[RealisticTest] 预填充 {preloadCount} 条记录...");
             var preloadItems = new List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)>();
             for (int i = 0; i < preloadCount; i++)
             {
@@ -300,16 +301,16 @@ namespace rag库
             try
             {
                 var preloadIds = await manager.AddEntriesExAsync(shardId, preloadItems);
-                Console.WriteLine($"[RealisticTest] 预填充完成: {preloadIds.Count} 条");
+                RagLog.WriteLine($"[RealisticTest] 预填充完成: {preloadIds.Count} 条");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[RealisticTest] 预填充失败: {ex.GetType().Name}: {ex.Message}");
+                RagLog.WriteLine($"[RealisticTest] 预填充失败: {ex.GetType().Name}: {ex.Message}");
                 return;
             }
 
             // 先让 VectorCache 加载一次，模拟服务启动后的首次查询
-            Console.WriteLine("[RealisticTest] 预加载 VectorCache...");
+            RagLog.WriteLine("[RealisticTest] 预加载 VectorCache...");
             _ = manager.GetShardCandidates(shardId);
 
             int writeTasks = 5;
@@ -350,12 +351,12 @@ namespace rag库
                         {
                             await manager.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[RealisticTest] 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[RealisticTest] 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[RealisticTest] 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[RealisticTest] 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
 
                         await Task.Delay(Random.Shared.Next(50, 200));
@@ -377,7 +378,7 @@ namespace rag库
                             // 每次读取后让缓存失效，模拟真实查询后下一次写入使缓存失效再重新加载的循环
                             var candidates = manager.GetShardCandidates(shardId);
                             Interlocked.Increment(ref readSuccess);
-                            Console.WriteLine($"[RealisticTest] 读取成功: task {taskId}, round {i + 1}/{readsPerTask}, count={candidates.Count}");
+                            RagLog.WriteLine($"[RealisticTest] 读取成功: task {taskId}, round {i + 1}/{readsPerTask}, count={candidates.Count}");
 
                             // 偶尔让缓存失效，触发重载
                             if (Random.Shared.NextDouble() < 0.3)
@@ -388,7 +389,7 @@ namespace rag库
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref readFail);
-                            Console.WriteLine($"[RealisticTest] 读取失败: task {taskId}, round {i + 1}/{readsPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[RealisticTest] 读取失败: task {taskId}, round {i + 1}/{readsPerTask} - {ex.Message}");
                         }
 
                         await Task.Delay(Random.Shared.Next(50, 300));
@@ -405,12 +406,12 @@ namespace rag库
                     {
                         await SnapshotCompressAsync(testDir);
                         Interlocked.Increment(ref backupCount);
-                        Console.WriteLine($"[RealisticTest] 备份完成: round {i + 1}/{backupRounds}");
+                        RagLog.WriteLine($"[RealisticTest] 备份完成: round {i + 1}/{backupRounds}");
                     }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref backupFailCount);
-                        Console.WriteLine($"[RealisticTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
+                        RagLog.WriteLine($"[RealisticTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
                     }
 
                     await Task.Delay(Random.Shared.Next(100, 500));
@@ -423,23 +424,23 @@ namespace rag库
 
             stopwatch.Stop();
 
-            Console.WriteLine("\n========== 真实场景并发测试结果 ==========");
-            Console.WriteLine($"总写入任务数: {writeTasks * writesPerTask}");
-            Console.WriteLine($"写入成功: {successCount}");
-            Console.WriteLine($"写入失败: {failCount}");
-            Console.WriteLine($"总读取任务数: {readTasks * readsPerTask}");
-            Console.WriteLine($"读取成功: {readSuccess}");
-            Console.WriteLine($"读取失败: {readFail}");
-            Console.WriteLine($"备份次数: {backupCount}");
-            Console.WriteLine($"备份失败: {backupFailCount}");
-            Console.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
-            Console.WriteLine($"写入成功率: {(successCount * 100.0 / (writeTasks * writesPerTask)):F2}%");
-            Console.WriteLine("==========================================\n");
+            RagLog.WriteLine("\n========== 真实场景并发测试结果 ==========");
+            RagLog.WriteLine($"总写入任务数: {writeTasks * writesPerTask}");
+            RagLog.WriteLine($"写入成功: {successCount}");
+            RagLog.WriteLine($"写入失败: {failCount}");
+            RagLog.WriteLine($"总读取任务数: {readTasks * readsPerTask}");
+            RagLog.WriteLine($"读取成功: {readSuccess}");
+            RagLog.WriteLine($"读取失败: {readFail}");
+            RagLog.WriteLine($"备份次数: {backupCount}");
+            RagLog.WriteLine($"备份失败: {backupFailCount}");
+            RagLog.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
+            RagLog.WriteLine($"写入成功率: {(successCount * 100.0 / (writeTasks * writesPerTask)):F2}%");
+            RagLog.WriteLine("==========================================\n");
 
             if (failCount == 0)
-                Console.WriteLine("[RealisticTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
+                RagLog.WriteLine("[RealisticTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
             else
-                Console.WriteLine("[RealisticTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
+                RagLog.WriteLine("[RealisticTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
 
             // 清理测试目录
             try
@@ -465,12 +466,12 @@ namespace rag库
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[DualManagerTest] 清理测试目录失败: {ex.Message}");
+                RagLog.WriteLine($"[DualManagerTest] 清理测试目录失败: {ex.Message}");
                 return;
             }
 
-            Console.WriteLine($"[DualManagerTest] 测试目录: {testDir}");
-            Console.WriteLine("[DualManagerTest] 模式: 两个 ShardManager 实例并发写入同一目录 + 快照备份");
+            RagLog.WriteLine($"[DualManagerTest] 测试目录: {testDir}");
+            RagLog.WriteLine("[DualManagerTest] 模式: 两个 ShardManager 实例并发写入同一目录 + 快照备份");
 
             // managerA 模拟 ShardManager.Instance，managerB 模拟 KBManager 创建的实例
             var managerA = new ShardManager(testDir);
@@ -482,7 +483,7 @@ namespace rag库
             int vectorDim = 384;
 
             // 预填充少量数据
-            Console.WriteLine("[DualManagerTest] 预填充 100 条记录...");
+            RagLog.WriteLine("[DualManagerTest] 预填充 100 条记录...");
             var preloadItems = new List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)>();
             for (int i = 0; i < 100; i++)
             {
@@ -491,7 +492,7 @@ namespace rag库
                 preloadItems.Add((vector, $"preload doc {i} content here", "preload", "test", new List<string> { "preload" }, 0, 1));
             }
             var preloadIds = await managerA.AddEntriesExAsync(shardId, preloadItems);
-            Console.WriteLine($"[DualManagerTest] 预填充完成: {preloadIds.Count} 条");
+            RagLog.WriteLine($"[DualManagerTest] 预填充完成: {preloadIds.Count} 条");
 
             int tasksPerManager = 5;
             int writesPerTask = 10;
@@ -521,12 +522,12 @@ namespace rag库
                         {
                             await managerA.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[DualManagerTest] A 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[DualManagerTest] A 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[DualManagerTest] A 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[DualManagerTest] A 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
                         await Task.Delay(Random.Shared.Next(50, 200));
                     }
@@ -546,12 +547,12 @@ namespace rag库
                         {
                             await managerB.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[DualManagerTest] B 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[DualManagerTest] B 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[DualManagerTest] B 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[DualManagerTest] B 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
                         await Task.Delay(Random.Shared.Next(50, 200));
                     }
@@ -567,12 +568,12 @@ namespace rag库
                     {
                         await SnapshotCompressAsync(testDir);
                         Interlocked.Increment(ref backupCount);
-                        Console.WriteLine($"[DualManagerTest] 备份完成: round {i + 1}/{backupRounds}");
+                        RagLog.WriteLine($"[DualManagerTest] 备份完成: round {i + 1}/{backupRounds}");
                     }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref backupFailCount);
-                        Console.WriteLine($"[DualManagerTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
+                        RagLog.WriteLine($"[DualManagerTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
                     }
                     await Task.Delay(Random.Shared.Next(100, 500));
                 }
@@ -581,20 +582,20 @@ namespace rag库
             await Task.WhenAll(allTasks);
             stopwatch.Stop();
 
-            Console.WriteLine("\n========== 双管理器并发测试结果 ==========");
-            Console.WriteLine($"总写入任务数: {tasksPerManager * 2 * writesPerTask}");
-            Console.WriteLine($"写入成功: {successCount}");
-            Console.WriteLine($"写入失败: {failCount}");
-            Console.WriteLine($"备份次数: {backupCount}");
-            Console.WriteLine($"备份失败: {backupFailCount}");
-            Console.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
-            Console.WriteLine($"写入成功率: {(successCount * 100.0 / (tasksPerManager * 2 * writesPerTask)):F2}%");
-            Console.WriteLine("==========================================\n");
+            RagLog.WriteLine("\n========== 双管理器并发测试结果 ==========");
+            RagLog.WriteLine($"总写入任务数: {tasksPerManager * 2 * writesPerTask}");
+            RagLog.WriteLine($"写入成功: {successCount}");
+            RagLog.WriteLine($"写入失败: {failCount}");
+            RagLog.WriteLine($"备份次数: {backupCount}");
+            RagLog.WriteLine($"备份失败: {backupFailCount}");
+            RagLog.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
+            RagLog.WriteLine($"写入成功率: {(successCount * 100.0 / (tasksPerManager * 2 * writesPerTask)):F2}%");
+            RagLog.WriteLine("==========================================\n");
 
             if (failCount == 0)
-                Console.WriteLine("[DualManagerTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
+                RagLog.WriteLine("[DualManagerTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
             else
-                Console.WriteLine("[DualManagerTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
+                RagLog.WriteLine("[DualManagerTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
 
             try
             {
@@ -630,12 +631,12 @@ namespace rag库
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[IngestBackupTest] 清理测试目录失败: {ex.Message}");
+                RagLog.WriteLine($"[IngestBackupTest] 清理测试目录失败: {ex.Message}");
                 return;
             }
 
-            Console.WriteLine($"[IngestBackupTest] 测试目录: {testDir}");
-            Console.WriteLine("[IngestBackupTest] 模式: 大分片 + 并发 ingest + 快照备份");
+            RagLog.WriteLine($"[IngestBackupTest] 测试目录: {testDir}");
+            RagLog.WriteLine("[IngestBackupTest] 模式: 大分片 + 并发 ingest + 快照备份");
 
             // 模拟 ShardManager.Instance 与 KnowledgeBaseManager.GetShardManager("default") 两个实例写入同一目录
             var managerA = new ShardManager(testDir);
@@ -648,7 +649,7 @@ namespace rag库
 
             // 预填充大分片，模拟用户已有的 80MB+ 分片
             int preloadCount = 8000;
-            Console.WriteLine($"[IngestBackupTest] 预填充 {preloadCount} 条记录，模拟大分片...");
+            RagLog.WriteLine($"[IngestBackupTest] 预填充 {preloadCount} 条记录，模拟大分片...");
             var preloadItems = new List<(float[] vector, string text, string? category, string? source, List<string>? tags, int chunkIndex, int totalChunks)>();
             for (int i = 0; i < preloadCount; i++)
             {
@@ -661,22 +662,22 @@ namespace rag库
             try
             {
                 var preloadIds = await managerA.AddEntriesExAsync(shardId, preloadItems);
-                Console.WriteLine($"[IngestBackupTest] 预填充完成: {preloadIds.Count} 条");
+                RagLog.WriteLine($"[IngestBackupTest] 预填充完成: {preloadIds.Count} 条");
 
                 var dataBinPath = Path.Combine(testDir, shardId, "data.bin");
                 var data2BinPath = Path.Combine(testDir, shardId, "data2.bin");
                 long dataBinSize = File.Exists(dataBinPath) ? new FileInfo(dataBinPath).Length : 0;
                 long data2BinSize = File.Exists(data2BinPath) ? new FileInfo(data2BinPath).Length : 0;
-                Console.WriteLine($"[IngestBackupTest] 分片大小: data.bin={dataBinSize / 1024.0 / 1024.0:F2}MB, data2.bin={data2BinSize / 1024.0 / 1024.0:F2}MB");
+                RagLog.WriteLine($"[IngestBackupTest] 分片大小: data.bin={dataBinSize / 1024.0 / 1024.0:F2}MB, data2.bin={data2BinSize / 1024.0 / 1024.0:F2}MB");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[IngestBackupTest] 预填充失败: {ex.GetType().Name}: {ex.Message}");
+                RagLog.WriteLine($"[IngestBackupTest] 预填充失败: {ex.GetType().Name}: {ex.Message}");
                 return;
             }
 
             // 预加载 VectorCache，模拟服务启动后的首次查询
-            Console.WriteLine("[IngestBackupTest] 预加载 VectorCache...");
+            RagLog.WriteLine("[IngestBackupTest] 预加载 VectorCache...");
             _ = managerA.GetShardCandidates(shardId);
 
             int tasksPerManager = 4;
@@ -710,12 +711,12 @@ namespace rag库
                         {
                             await managerA.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[IngestBackupTest] A 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[IngestBackupTest] A 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[IngestBackupTest] A 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[IngestBackupTest] A 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
                         await Task.Delay(Random.Shared.Next(50, 200));
                     }
@@ -735,12 +736,12 @@ namespace rag库
                         {
                             await managerB.AddEntriesExAsync(shardId, items);
                             Interlocked.Increment(ref successCount);
-                            Console.WriteLine($"[IngestBackupTest] B 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
+                            RagLog.WriteLine($"[IngestBackupTest] B 写入成功: task {taskId}, round {i + 1}/{writesPerTask}");
                         }
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref failCount);
-                            Console.WriteLine($"[IngestBackupTest] B 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[IngestBackupTest] B 写入失败: task {taskId}, round {i + 1}/{writesPerTask} - {ex.Message}");
                         }
                         await Task.Delay(Random.Shared.Next(50, 200));
                     }
@@ -759,7 +760,7 @@ namespace rag库
                         {
                             var candidates = managerA.GetShardCandidates(shardId);
                             Interlocked.Increment(ref readSuccess);
-                            Console.WriteLine($"[IngestBackupTest] 读取成功: task {taskId}, round {i + 1}/{readsPerTask}, count={candidates.Count}");
+                            RagLog.WriteLine($"[IngestBackupTest] 读取成功: task {taskId}, round {i + 1}/{readsPerTask}, count={candidates.Count}");
                             if (Random.Shared.NextDouble() < 0.3)
                             {
                                 VectorMemoryCache.Invalidate(shardId);
@@ -768,7 +769,7 @@ namespace rag库
                         catch (Exception ex)
                         {
                             Interlocked.Increment(ref readFail);
-                            Console.WriteLine($"[IngestBackupTest] 读取失败: task {taskId}, round {i + 1}/{readsPerTask} - {ex.Message}");
+                            RagLog.WriteLine($"[IngestBackupTest] 读取失败: task {taskId}, round {i + 1}/{readsPerTask} - {ex.Message}");
                         }
                         await Task.Delay(Random.Shared.Next(100, 400));
                     }
@@ -784,12 +785,12 @@ namespace rag库
                     {
                         await SnapshotCompressAsync(testDir);
                         Interlocked.Increment(ref backupCount);
-                        Console.WriteLine($"[IngestBackupTest] 备份完成: round {i + 1}/{backupRounds}");
+                        RagLog.WriteLine($"[IngestBackupTest] 备份完成: round {i + 1}/{backupRounds}");
                     }
                     catch (Exception ex)
                     {
                         Interlocked.Increment(ref backupFailCount);
-                        Console.WriteLine($"[IngestBackupTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
+                        RagLog.WriteLine($"[IngestBackupTest] 备份失败: round {i + 1}/{backupRounds} - {ex.Message}");
                     }
                     await Task.Delay(Random.Shared.Next(200, 800));
                 }
@@ -798,23 +799,23 @@ namespace rag库
             await Task.WhenAll(allTasks);
             stopwatch.Stop();
 
-            Console.WriteLine("\n========== 大分片 ingest + 备份测试结果 ==========");
-            Console.WriteLine($"总写入任务数: {tasksPerManager * 2 * writesPerTask}");
-            Console.WriteLine($"写入成功: {successCount}");
-            Console.WriteLine($"写入失败: {failCount}");
-            Console.WriteLine($"总读取任务数: {readTasks * readsPerTask}");
-            Console.WriteLine($"读取成功: {readSuccess}");
-            Console.WriteLine($"读取失败: {readFail}");
-            Console.WriteLine($"备份次数: {backupCount}");
-            Console.WriteLine($"备份失败: {backupFailCount}");
-            Console.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
-            Console.WriteLine($"写入成功率: {(successCount * 100.0 / (tasksPerManager * 2 * writesPerTask)):F2}%");
-            Console.WriteLine("==================================================\n");
+            RagLog.WriteLine("\n========== 大分片 ingest + 备份测试结果 ==========");
+            RagLog.WriteLine($"总写入任务数: {tasksPerManager * 2 * writesPerTask}");
+            RagLog.WriteLine($"写入成功: {successCount}");
+            RagLog.WriteLine($"写入失败: {failCount}");
+            RagLog.WriteLine($"总读取任务数: {readTasks * readsPerTask}");
+            RagLog.WriteLine($"读取成功: {readSuccess}");
+            RagLog.WriteLine($"读取失败: {readFail}");
+            RagLog.WriteLine($"备份次数: {backupCount}");
+            RagLog.WriteLine($"备份失败: {backupFailCount}");
+            RagLog.WriteLine($"总耗时: {stopwatch.Elapsed.TotalSeconds:F2}s");
+            RagLog.WriteLine($"写入成功率: {(successCount * 100.0 / (tasksPerManager * 2 * writesPerTask)):F2}%");
+            RagLog.WriteLine("==================================================\n");
 
             if (failCount == 0)
-                Console.WriteLine("[IngestBackupTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
+                RagLog.WriteLine("[IngestBackupTest] ✅ 全部写入成功，文件锁定问题已解决喵~ (=^･ω･^=)");
             else
-                Console.WriteLine("[IngestBackupTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
+                RagLog.WriteLine("[IngestBackupTest] ❌ 仍有写入失败，文件锁定问题未完全解决 QAQ");
 
             try
             {

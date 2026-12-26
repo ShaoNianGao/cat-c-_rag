@@ -370,7 +370,7 @@ namespace RagSystem.Cache
                 _ftsIndex?.Clear();
                 SaveMetadata();
                 SaveVectorIndex();
-                Console.WriteLine("[Cache] 缓存已清空");
+                RagLog.WriteLine("[Cache] 缓存已清空");
             }
             finally
             {

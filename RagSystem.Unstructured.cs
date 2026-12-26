@@ -67,7 +67,7 @@ namespace RagSystem.Unstructured
                 result.TotalSections = sections.Count;
                 result.TotalRawChars = sections.Sum(s => s.Content?.Length ?? 0);
 
-                Console.WriteLine("[Unstructured] 解析完成: " + sections.Count + " 个段落, " + result.TotalRawChars + " 字符");
+                RagLog.WriteLine("[Unstructured] 解析完成: " + sections.Count + " 个段落, " + result.TotalRawChars + " 字符");
                 await Progress(client, "file_ingest", "解析完成: " + sections.Count + " 个段落, " + result.TotalRawChars + " 字符");
 
                 if (sections.Count == 0)
@@ -82,7 +82,7 @@ namespace RagSystem.Unstructured
                 var auditResult = AuditSections(sections, client);
                 result.AuditResult = auditResult;
 
-                Console.WriteLine("[Unstructured] 审核结果: 通过 " + auditResult.PassedCount + "/" + auditResult.TotalCount +
+                RagLog.WriteLine("[Unstructured] 审核结果: 通过 " + auditResult.PassedCount + "/" + auditResult.TotalCount +
                     ", 拒绝 " + auditResult.RejectedCount + ", 警告 " + auditResult.WarningCount);
 
                 await Progress(client, "file_ingest",
@@ -145,7 +145,7 @@ namespace RagSystem.Unstructured
                 result.IngestResult = ingestResult;
                 result.ElapsedMs = sw.ElapsedMilliseconds;
 
-                Console.WriteLine("[Unstructured] 文件入库完成: " + ingestResult.Message + ", 耗时 " + sw.ElapsedMilliseconds + "ms");
+                RagLog.WriteLine("[Unstructured] 文件入库完成: " + ingestResult.Message + ", 耗时 " + sw.ElapsedMilliseconds + "ms");
                 await Progress(client, "file_ingest", "文件入库完成: " + ingestResult.Message + ", 总耗时 " + sw.ElapsedMilliseconds + "ms");
 
                 return result;
@@ -156,7 +156,7 @@ namespace RagSystem.Unstructured
                 result.Success = false;
                 result.Message = "文件入库失败: " + ex.Message;
                 result.ElapsedMs = sw.ElapsedMilliseconds;
-                Console.WriteLine("[Unstructured] 文件入库异常: " + ex.Message);
+                RagLog.WriteLine("[Unstructured] 文件入库异常: " + ex.Message);
                 return result;
             }
         }
@@ -568,7 +568,7 @@ namespace RagSystem.Unstructured
 
         private async Task Progress(WsClientContext? client, string action, string message)
         {
-            Console.WriteLine("[" + action + "] " + message);
+            RagLog.WriteLine("[" + action + "] " + message);
             if (client != null)
                 await client.SendProgressAsync(action, message);
         }

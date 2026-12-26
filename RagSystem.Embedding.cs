@@ -39,7 +39,7 @@ namespace RagSystem.Embedding
             var apiKey = ConfigManager.GetEnv("RAG_EMBEDDING_API_KEY");
             var modelName = ConfigManager.GetEnv("RAG_EMBEDDING_MODEL_NAME", "nomic-embed-text");
 
-            Console.WriteLine($"[Embedding] 测试连接: provider={provider}, url={apiUrl}");
+            RagLog.WriteLine($"[Embedding] 测试连接: provider={provider}, url={apiUrl}");
 
             try
             {

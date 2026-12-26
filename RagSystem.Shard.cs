@@ -26,22 +26,31 @@ namespace RagSystem.Shard
     ///   └── shard_<时间>_<uid>/               分片目录
     ///       ├── data.bin                      向量二进制流（Library A）
     ///       ├── data2.bin                     源数据二进制流（Library B）
+    ///       ├── data3.bin                     图片二进制流（Library C，v1.1 新增，仅含图片的分片才创建）
     ///       └── offset.index                  偏移索引 JSON（uuid→偏移+元数据）
     /// 
     /// data.bin 单条格式：
-    ///   [int32 dim][float[dim] vector]
+    ///   文本向量：[int32 dim][float[dim] vector]
+    ///   图片向量：[0xFF 'C' 'A' 'T'][byte kind=1][byte version=1][uint16 reserved][int32 dim][float[dim] vector]
+    ///             （图片向量带 8 字节标头，用于与文本向量区分；详见 RagSystem.Shard.Mixed.cs）
     /// 
     /// data2.bin 单条格式：
     ///   [int32 textByteLen][utf8 bytes text]
     /// 
+    /// data3.bin 单条格式：
+    ///   [int32 metaByteLen][utf8 bytes meta json][int32 imageByteLen][image bytes]
+    /// 
     /// offset.index 结构：
-    ///   { entries: { uuid: { dataOffset, dataLength, data2Offset, data2Length,
+    ///   { entries: { uuid: { dataOffset, dataLength, data2Offset, data2Length, data3Offset, data3Length,
     ///                        text, hash, timestamp, isDeleted, metadata } } }
     /// </summary>
-    public class ShardManager
+    public partial class ShardManager
     {
         private static readonly Lazy<ShardManager> _defaultInstance =
-            new Lazy<ShardManager>(() => new ShardManager(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag")));
+            new Lazy<ShardManager>(() => new ShardManager(
+                Environment.GetEnvironmentVariable("RAG_DATA_ROOT") is { Length: > 0 } envRoot
+                    ? Path.GetFullPath(envRoot)
+                    : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag")));
         public static ShardManager Instance => _defaultInstance.Value;
 
         private readonly string _ragRoot;
@@ -119,7 +128,7 @@ namespace RagSystem.Shard
                 ScanAndRecoverOrphanShards();
                 
                 SaveMasterIndex();
-                Console.WriteLine("[ShardManager] 创建新主索引 index.json");
+                RagLog.WriteLine("[ShardManager] 创建新主索引 index.json");
             }
 
             // 初始化 FTS 全文索引
@@ -650,14 +659,9 @@ namespace RagSystem.Shard
 
             string dataBinPath = Path.Combine(shardPath, "data.bin");
             using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            fs.Seek(entry.DataOffset, SeekOrigin.Begin);
-            using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
-            int dim = br.ReadInt32();
-            float[] vector = new float[dim];
-            for (int i = 0; i < dim; i++)
-                vector[i] = br.ReadSingle();
-            return vector;
+            // 统一走带标头识别的读取：图片向量带 8 字节标头，文本向量保持原格式
+            return TryReadVectorRecord(fs, entry.DataOffset, out var vector, out _) ? vector : null;
         }
 
         /// <summary>
@@ -821,10 +825,6 @@ namespace RagSystem.Shard
 
             using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-            int headerSize = 4;
-            byte[] headerBuf = new byte[headerSize];
-            byte[]? vecBuf = null;
-
             foreach (var entryId in entryIds)
             {
                 if (!offsetIndex.Entries.TryGetValue(entryId, out var entry))
@@ -832,33 +832,16 @@ namespace RagSystem.Shard
                 if (entry.IsDeleted)
                     continue;
 
-                fs.Seek(entry.DataOffset, SeekOrigin.Begin);
-
-                int read = fs.Read(headerBuf, 0, headerSize);
-                if (read < headerSize) continue;
-                int dim = BitConverter.ToInt32(headerBuf, 0);
-
-                int vectorByteSize = dim * 4;
-                if (vecBuf == null || vecBuf.Length < vectorByteSize)
-                    vecBuf = new byte[vectorByteSize];
-
-                int totalRead = 0;
-                while (totalRead < vectorByteSize)
-                {
-                    int n = fs.Read(vecBuf, totalRead, vectorByteSize - totalRead);
-                    if (n == 0) break;
-                    totalRead += n;
-                }
-
-                if (totalRead < vectorByteSize) continue;
-
-                float[] vector = new float[dim];
-                Buffer.BlockCopy(vecBuf, 0, vector, 0, vectorByteSize);
+                // 统一走带标头识别的读取，并记录向量类型与关联组，供检索时按类型过滤
+                if (!TryReadVectorRecord(fs, entry.DataOffset, out var vector, out var kind))
+                    continue;
 
                 result.Add(new SearchCandidate
                 {
                     Id = entryId,
-                    Vector = vector
+                    Vector = vector,
+                    Kind = kind,
+                    GroupId = entry.Metadata?.GroupId ?? ""
                 });
             }
 
@@ -1026,6 +1009,19 @@ namespace RagSystem.Shard
             if (allCandidates.Count == 0)
                 return new List<SearchResult>();
 
+            // 文本检索不检索图片向量：只保留文本类型的候选（图片向量带标头，Kind=image）
+            if (allCandidates.Any(c => !string.Equals(c.Kind, KindText, StringComparison.OrdinalIgnoreCase)))
+            {
+                var beforeKindFilter = allCandidates.Count;
+                allCandidates = allCandidates
+                    .Where(c => string.Equals(c.Kind, KindText, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                RagLog.WriteLine($"[Recall] 文本检索过滤图片向量: {beforeKindFilter} → {allCandidates.Count} 条");
+            }
+
+            if (allCandidates.Count == 0)
+                return new List<SearchResult>();
+
             // 标签筛选：只保留包含任意指定标签的条目
             if (tags != null && tags.Count > 0)
             {
@@ -1069,103 +1065,20 @@ namespace RagSystem.Shard
             if (results.Count == 0)
                 return results;
 
-            // 3. 按需从 data2.bin 批量加载文本
-            var idsByShard = new Dictionary<string, List<string>>();
-            foreach (var r in results)
-            {
-                // 根据 entryId 找到所属分片
-                foreach (var shard in masterIndex.Shards)
-                {
-                    var offsetIndex = LoadOffsetIndexFromPath(Path.Combine(_ragRoot, shard.Id));
-                    if (offsetIndex.Entries.ContainsKey(r.Id))
-                    {
-                        if (!idsByShard.ContainsKey(shard.Id))
-                            idsByShard[shard.Id] = new List<string>();
-                        idsByShard[shard.Id].Add(r.Id);
-                        break;
-                    }
-                }
-            }
-
-            var textMap = new Dictionary<string, string>();
-            foreach (var (shardId, ids) in idsByShard)
-            {
-                var texts = BatchReadSourceText(shardId, ids);
-                CuteLog.WriteLine($"[Recall] 文本加载: 分片 {shardId}, 请求 {ids.Count} 条, 实际加载 {texts.Count} 条");
-                foreach (var kv in texts)
-                    textMap[kv.Key] = kv.Value;
-            }
-
-            // 4. 填充文本、分片ID 和元数据
-            // 构建 entryId → shardId 反向映射
-            var entryToShard = new Dictionary<string, string>();
-            var entryMetadata = new Dictionary<string, (string source, string category, List<string> tags, int chunkIndex, int totalChunks, string timestamp)>();
-            
-            foreach (var (shardId, ids) in idsByShard)
-            {
-                var offsetIndex = LoadOffsetIndexFromPath(Path.Combine(_ragRoot, shardId));
-                foreach (var id in ids)
-                {
-                    entryToShard[id] = shardId;
-                    
-                    // 提取元数据
-                    if (offsetIndex.Entries.TryGetValue(id, out var offsetEntry))
-                    {
-                        var meta = offsetEntry.Metadata ?? new EntryMetadata();
-                        entryMetadata[id] = (meta.Source, meta.Category, meta.Tags ?? new List<string>(), meta.ChunkIndex, meta.TotalChunks, offsetEntry.Timestamp);
-                    }
-                }
-            }
-
-            foreach (var r in results)
-            {
-                if (textMap.TryGetValue(r.Id, out var text))
-                    r.Text = text;
-                if (entryToShard.TryGetValue(r.Id, out var sid))
-                    r.ShardId = sid;
-                if (entryMetadata.TryGetValue(r.Id, out var meta))
-                {
-                    r.Source = meta.source;
-                    r.Category = meta.category;
-                    r.Tags = meta.tags;
-                    r.ChunkIndex = meta.chunkIndex;
-                    r.TotalChunks = meta.totalChunks;
-                    r.Timestamp = meta.timestamp;
-                }
-            }
+            // 3. 按需从 data2.bin 批量加载文本，并填充分片、元数据、向量类型与关联组
+            FillResultDetails(results);
 
             sw.Stop();
-            CuteLog.WriteLine($"[Recall] 全量检索完成: {results.Count} 条结果, 总耗时 {sw.ElapsedMilliseconds}ms");
-            
+            RagLog.WriteLine($"[Recall] 全量检索完成: {results.Count} 条结果, 总耗时 {sw.ElapsedMilliseconds}ms");
+
             // 打印结果分布
             var resultShardDist = results.GroupBy(r => r.ShardId).Select(g => $"{g.Key}: {g.Count()}条");
-            CuteLog.WriteLine($"[Recall] 结果分布: {string.Join(", ", resultShardDist)}");
+            RagLog.WriteLine($"[Recall] 结果分布: {string.Join(", ", resultShardDist)}");
 
-            // 诊断日志：打印各分片来源分布和样本
+            // 诊断日志：空文本结果数
             var emptyTextCount = results.Count(r => string.IsNullOrEmpty(r.Text));
             if (emptyTextCount > 0)
-                CuteLog.WriteLine($"[Recall] ⚠️ 空文本结果数: {emptyTextCount}");
-            
-            // 按来源统计
-            var sourceDist = results.GroupBy(r => string.IsNullOrEmpty(r.Source) ? "(无来源)" : r.Source)
-                .Select(g => $"{g.Key}: {g.Count()}条");
-            CuteLog.WriteLine($"[Recall] 来源分布: {string.Join(", ", sourceDist)}");
-            
-            // 打印前3条旧分片结果的文本预览
-            foreach (var shard in masterIndex.Shards)
-            {
-                var shardResults = results.Where(r => r.ShardId == shard.Id).Take(3).ToList();
-                if (shardResults.Count > 0)
-                {
-                    CuteLog.WriteLine($"[Recall] 分片 {shard.Id} 前{shardResults.Count}条文本预览:");
-                    foreach (var sr in shardResults)
-                    {
-                        var preview = sr.Text.Length > 80 ? sr.Text.Substring(0, 80) + "..." : sr.Text;
-                        preview = preview.Replace("\r", "").Replace("\n", " ");
-                        Console.WriteLine($"  [{sr.Score:F4}] source={sr.Source} text={preview}");
-                    }
-                }
-            }
+                RagLog.WriteLine($"[Recall] ⚠️ 空文本结果数: {emptyTextCount}");
 
             // ── 阶段3: 写入缓存（如果启用）──
             if (useCache && queryText != null && results.Count > 0 && _queryCache != null)
@@ -1246,7 +1159,14 @@ namespace RagSystem.Shard
                             Tags = entry.Metadata?.Tags ?? new List<string>(),
                             ChunkIndex = entry.Metadata?.ChunkIndex ?? 0,
                             TotalChunks = entry.Metadata?.TotalChunks ?? 0,
-                            TextLength = entry.Data2Length
+                            TextLength = entry.Data2Length,
+                            Kind = string.IsNullOrEmpty(entry.Metadata?.VectorKind) ? KindText : entry.Metadata!.VectorKind,
+                            GroupId = entry.Metadata?.GroupId ?? "",
+                            ImageName = entry.Metadata?.ImageName ?? "",
+                            ImageMime = entry.Metadata?.ImageMime ?? "",
+                            ImageWidth = entry.Metadata?.ImageWidth ?? 0,
+                            ImageHeight = entry.Metadata?.ImageHeight ?? 0,
+                            ImageBytes = entry.Metadata?.ImageSize ?? 0
                         });
                     }
                 }
@@ -1309,7 +1229,8 @@ namespace RagSystem.Shard
                 return;
 
             var stats = _ftsIndex.GetStats();
-            int totalEntries = _masterIndex.TotalEntries;
+            // FTS 只收录文本条目，因此与“未删除的文本条目数”比较（图片条目不进倒排索引）
+            int totalEntries = CountTextEntries();
 
             if (stats.DocCount == totalEntries && totalEntries > 0)
             {
@@ -1338,7 +1259,7 @@ namespace RagSystem.Shard
             int lastProgress = -1;
             var progressLock = new object();
 
-            Console.WriteLine();
+            RagLog.WriteLine();
             CuteLog.WriteLine($"[FTS] 开始全量重建索引，共 {totalEntries} 条文档喵~");
 
             foreach (var shard in _masterIndex.Shards)
@@ -1349,7 +1270,7 @@ namespace RagSystem.Shard
                     var offsetIndex = LoadOffsetIndexFromPath(shardPath);
 
                     var validEntries = offsetIndex.Entries
-                        .Where(kv => !kv.Value.IsDeleted)
+                        .Where(kv => !kv.Value.IsDeleted && !IsImageEntry(kv.Value))
                         .ToList();
 
                     if (validEntries.Count == 0) continue;
@@ -1394,9 +1315,9 @@ namespace RagSystem.Shard
             sw.Stop();
 
             PrintProgressBar(100, totalDocs, totalDocs, sw.Elapsed);
-            Console.WriteLine();
+            RagLog.WriteLine();
             CuteLog.WriteLine($"[FTS] 全量重建完成: {totalDocs} 篇文档, 耗时 {FormatDuration(sw.Elapsed)}");
-            Console.WriteLine();
+            RagLog.WriteLine();
         }
 
         /// <summary>
@@ -1416,7 +1337,7 @@ namespace RagSystem.Shard
                 ? $"ETA {FormatDuration(TimeSpan.FromSeconds(elapsed.TotalSeconds * (100 - percent) / percent))}"
                 : "";
 
-            Console.Write($"\r  {bar} {percent,3}%  {processed}/{total}  {speed}  {eta}");
+            RagLog.Write($"\r  {bar} {percent,3}%  {processed}/{total}  {speed}  {eta}");
         }
 
         /// <summary>
@@ -1499,7 +1420,8 @@ namespace RagSystem.Shard
             foreach (var shard in _masterIndex!.Shards)
             {
                 var offsetIndex = LoadOffsetIndexFromPath(shard.Id);
-                if (offsetIndex.Entries.Values.Any(e => !e.IsDeleted && e.Hash == hash))
+                // 图片条目不参与文本去重
+                if (offsetIndex.Entries.Values.Any(e => !e.IsDeleted && !IsImageEntry(e) && e.Hash == hash))
                     return true;
             }
             return false;
@@ -1535,30 +1457,70 @@ namespace RagSystem.Shard
                     return newIndex;
                 }
 
-                // 流式遍历 data.bin 和 data2.bin，逐条重建索引
+                // 流式遍历 data.bin 和 data2.bin，逐条重建索引；图片条目同时从 C 库（data3.bin）恢复图片属性
                 using var dataFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var dataBr = new BinaryReader(dataFs, Encoding.UTF8, false);
                 using var srcFs = new FileStream(data2BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var srcBr = new BinaryReader(srcFs, Encoding.UTF8, false);
 
+                var data3BinPath = Path.Combine(shardPath, ImageLibraryFileName);
+                using var imgFs = File.Exists(data3BinPath)
+                    ? new FileStream(data3BinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
+                    : null;
+                using var imgBr = imgFs != null ? new BinaryReader(imgFs, Encoding.UTF8, false) : null;
+
                 while (dataFs.Position < dataFs.Length && srcFs.Position < srcFs.Length)
                 {
                     string entryId = Guid.NewGuid().ToString("N");
 
-                    // 读取 data.bin 中一条
+                    // 读取 data.bin 中一条（先判断是否带图片向量标头）
                     long dataOffset = dataFs.Position;
+                    byte[] head = dataBr.ReadBytes(4);
+                    if (head.Length < 4) break;
+
+                    bool isImage = head[0] == 0xFF && head[1] == (byte)'C' && head[2] == (byte)'A' && head[3] == (byte)'T';
+                    if (isImage)
+                    {
+                        byte[] headerRest = dataBr.ReadBytes(VectorHeaderSize - 4);
+                        if (headerRest.Length < VectorHeaderSize - 4) break;
+                    }
+
                     int dim = dataBr.ReadInt32();
-                    float[] vector = new float[dim];
-                    for (int i = 0; i < dim; i++)
-                        vector[i] = dataBr.ReadSingle();
+                    if (dim <= 0 || dim > MaxVectorDimension) break;
+                    dataBr.ReadBytes(dim * 4);
                     int dataLength = (int)(dataFs.Position - dataOffset);
 
                     // 读取 data2.bin 中一条
                     long data2Offset = srcFs.Position;
                     int textLen = srcBr.ReadInt32();
+                    if (textLen < 0) break;
                     byte[] textBytes = srcBr.ReadBytes(textLen);
                     int data2Length = (int)(srcFs.Position - data2Offset);
                     string text = Encoding.UTF8.GetString(textBytes);
+
+                    // 读取 C 库中对应的一条图片记录（按顺序一一对应）
+                    long data3Offset = 0;
+                    int data3Length = 0;
+                    int imageSize = 0;
+                    ImageRecordMeta? imageMeta = null;
+                    if (isImage && imgFs != null && imgBr != null)
+                    {
+                        data3Offset = imgFs.Position;
+                        int metaLen = imgBr.ReadInt32();
+                        byte[] metaBytes = imgBr.ReadBytes(metaLen);
+                        imageSize = imgBr.ReadInt32();
+                        imgBr.ReadBytes(imageSize);
+                        data3Length = (int)(imgFs.Position - data3Offset);
+
+                        try
+                        {
+                            imageMeta = JsonSerializer.Deserialize<ImageRecordMeta>(Encoding.UTF8.GetString(metaBytes));
+                        }
+                        catch (JsonException)
+                        {
+                            imageMeta = null;
+                        }
+                    }
 
                     newIndex.Entries[entryId] = new OffsetEntry
                     {
@@ -1566,10 +1528,22 @@ namespace RagSystem.Shard
                         DataLength = dataLength,
                         Data2Offset = data2Offset,
                         Data2Length = data2Length,
+                        Data3Offset = data3Offset,
+                        Data3Length = data3Length,
                         Hash = ComputeHash(text),
                         Timestamp = Now(),
                         IsDeleted = false,
-                        Metadata = new EntryMetadata()
+                        Metadata = new EntryMetadata
+                        {
+                            VectorKind = isImage ? KindImage : KindText,
+                            GroupId = imageMeta?.GroupId ?? "",
+                            ImageName = imageMeta?.Name ?? "",
+                            ImageMime = imageMeta?.Mime ?? "",
+                            ImageWidth = imageMeta?.Width ?? 0,
+                            ImageHeight = imageMeta?.Height ?? 0,
+                            ImageSize = imageSize,
+                            ImageSha256 = imageMeta?.Sha256 ?? ""
+                        }
                     };
                 }
 
@@ -1591,7 +1565,7 @@ namespace RagSystem.Shard
                 RebuildShardIndex(shard.Id);
             }
             SaveMasterIndex();
-            Console.WriteLine("[ShardManager] 全部分片索引重建完成");
+            RagLog.WriteLine("[ShardManager] 全部分片索引重建完成");
         }
 
         #endregion
@@ -1956,6 +1930,14 @@ namespace RagSystem.Shard
         [JsonPropertyName("data2_length")]
         public int Data2Length { get; set; }
 
+        /// <summary>在 C 库（data3.bin，图片二进制库）中的偏移量；无图片时为 0</summary>
+        [JsonPropertyName("data3_offset")]
+        public long Data3Offset { get; set; }
+
+        /// <summary>在 C 库中的记录长度（含元信息头）；无图片时为 0</summary>
+        [JsonPropertyName("data3_length")]
+        public int Data3Length { get; set; }
+
         /// <summary>源文本（不序列化到 JSON，按需从 data2.bin 流式加载）</summary>
         [JsonIgnore]
         public string Text { get; set; } = "";
@@ -1990,6 +1972,38 @@ namespace RagSystem.Shard
 
         [JsonPropertyName("total_chunks")]
         public int TotalChunks { get; set; }
+
+        /// <summary>向量类型：text（默认，旧数据为空亦视为 text）或 image；与 data.bin 中的向量标头一致</summary>
+        [JsonPropertyName("vector_kind")]
+        public string VectorKind { get; set; } = "";
+
+        /// <summary>关联组 ID：同一批次入库的文本与图片共享，用于双向关联检索</summary>
+        [JsonPropertyName("group_id")]
+        public string GroupId { get; set; } = "";
+
+        /// <summary>图片名称（仅图片条目）</summary>
+        [JsonPropertyName("image_name")]
+        public string ImageName { get; set; } = "";
+
+        /// <summary>图片 MIME 类型（仅图片条目）</summary>
+        [JsonPropertyName("image_mime")]
+        public string ImageMime { get; set; } = "";
+
+        /// <summary>图片宽度（像素）</summary>
+        [JsonPropertyName("image_width")]
+        public int ImageWidth { get; set; }
+
+        /// <summary>图片高度（像素）</summary>
+        [JsonPropertyName("image_height")]
+        public int ImageHeight { get; set; }
+
+        /// <summary>图片二进制字节数（不含 C 库记录头）</summary>
+        [JsonPropertyName("image_size")]
+        public int ImageSize { get; set; }
+
+        /// <summary>图片二进制 SHA256（十六进制小写）</summary>
+        [JsonPropertyName("image_sha256")]
+        public string ImageSha256 { get; set; } = "";
     }
 
     /// <summary>搜索候选条目</summary>
@@ -1998,6 +2012,12 @@ namespace RagSystem.Shard
         public string Id { get; set; } = "";
         public string Text { get; set; } = "";
         public float[] Vector { get; set; } = Array.Empty<float>();
+
+        /// <summary>向量类型：text 或 image（由向量记录标头识别）</summary>
+        public string Kind { get; set; } = "text";
+
+        /// <summary>关联组 ID</summary>
+        public string GroupId { get; set; } = "";
     }
 
     /// <summary>搜索结果（含元数据，支持前端删除操作）</summary>
@@ -2013,6 +2033,27 @@ namespace RagSystem.Shard
         public int ChunkIndex { get; set; }
         public int TotalChunks { get; set; }
         public string Timestamp { get; set; } = "";
+
+        /// <summary>条目类型：text 或 image</summary>
+        public string Kind { get; set; } = "text";
+
+        /// <summary>关联组 ID</summary>
+        public string GroupId { get; set; } = "";
+
+        /// <summary>图片名称（仅图片条目）</summary>
+        public string ImageName { get; set; } = "";
+
+        /// <summary>图片 MIME 类型（仅图片条目）</summary>
+        public string ImageMime { get; set; } = "";
+
+        /// <summary>图片宽度（像素）</summary>
+        public int ImageWidth { get; set; }
+
+        /// <summary>图片高度（像素）</summary>
+        public int ImageHeight { get; set; }
+
+        /// <summary>图片二进制字节数（仅图片条目）</summary>
+        public int ImageBytes { get; set; }
     }
 
     /// <summary>知识库条目摘要（数据浏览页用）</summary>
@@ -2028,6 +2069,27 @@ namespace RagSystem.Shard
         public int ChunkIndex { get; set; }
         public int TotalChunks { get; set; }
         public int TextLength { get; set; }
+
+        /// <summary>条目类型：text 或 image</summary>
+        public string Kind { get; set; } = "text";
+
+        /// <summary>关联组 ID</summary>
+        public string GroupId { get; set; } = "";
+
+        /// <summary>图片名称（仅图片条目）</summary>
+        public string ImageName { get; set; } = "";
+
+        /// <summary>图片 MIME 类型（仅图片条目）</summary>
+        public string ImageMime { get; set; } = "";
+
+        /// <summary>图片宽度（像素）</summary>
+        public int ImageWidth { get; set; }
+
+        /// <summary>图片高度（像素）</summary>
+        public int ImageHeight { get; set; }
+
+        /// <summary>图片二进制字节数（仅图片条目）</summary>
+        public int ImageBytes { get; set; }
     }
 
     #endregion

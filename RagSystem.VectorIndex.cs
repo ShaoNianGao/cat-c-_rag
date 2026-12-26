@@ -222,7 +222,7 @@ namespace RagSystem.Shard
                 }
             }
             if (skippedDim > 0)
-                Console.WriteLine($"[VectorIndex] ⚠ 跳过 {skippedDim} 个维度不匹配向量（疑似旧模型残留数据）");
+                RagLog.WriteLine($"[VectorIndex] ⚠ 跳过 {skippedDim} 个维度不匹配向量（疑似旧模型残留数据）");
 
             return scored
                 .OrderByDescending(x => x.score)
@@ -299,7 +299,7 @@ namespace RagSystem.Shard
             int totalSkipped = 0;
             for (int i = 0; i < skippedByWorker.Length; i++) totalSkipped += skippedByWorker[i];
             if (totalSkipped > 0)
-                Console.WriteLine($"[VectorIndex] ⚠ 跳过 {totalSkipped} 个维度不匹配向量（疑似旧模型残留数据）");
+                RagLog.WriteLine($"[VectorIndex] ⚠ 跳过 {totalSkipped} 个维度不匹配向量（疑似旧模型残留数据）");
 
             // 合并所有线程的结果（无锁）
             return workerResults

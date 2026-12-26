@@ -1,13 +1,12 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Net.Sockets;
 using System.Text;
-using System.Text.Json.Serialization;
+using System.Text.Json;
 using System.Threading.Tasks;
+using RagSystem;
 using RagSystem.Config;
 using RagSystem.Ws;
 using RagSystem.Embedding;
@@ -19,210 +18,345 @@ using RagSystem.Unstructured;
 using RagSystem.Backup;
 using RagSystem.KB;
 using RagSystem.Search;
-
+using RagSystem.Mixed;
+using RagSystem.Bridge;
 
 namespace rag库
 {
-    // 编译时信息（用于 /api/version 端点）
-    // BuildInfo 实际定义在 Properties/BuildInfo.cs（由 csproj 的 InjectBuildInfo 目标在编译前生成）
-    internal static partial class BuildInfo
+    /// <summary>
+    /// RAG 库的 action 注册入口。
+    /// 功能描述：v1.1 起本项目作为库被 Dream EDA 进程内直接调用，原来的独立进程宿主（WebSocket 服务、守护进程模式、
+    /// 密码重置与登录）已移除；这里只负责把全部 action 登记到 <see cref="RagActionHost"/> 的路由表。
+    /// </summary>
+    public static class Program
     {
-    }
-
-    internal class Program
-    {
-        static async Task Main(string[] args)
+        /// <summary>
+        /// 登记全部 action。
+        /// 功能描述：宿主初始化 RAG 库时调用一次；包含嵌入、重排序、配置、入库、非结构化文件、召回、线程池、
+        /// 备份、知识库以及 v1.1 新增的图文混合 action。
+        /// </summary>
+        public static void RegisterAllActions()
         {
-            // 真实场景并发测试模式
-            if (args.Any(a => a == "--test-concurrency-realistic" || a == "-tcr"))
-            {
-                await ConcurrencyTest.RunRealisticAsync();
-                return;
-            }
+            RegisterEmbeddingActions();
+            RegisterRerankActions();
+            RegisterConfigActions();
+            RegisterIngestActions();
+            RegisterUnstructuredActions();
+            RegisterRecallActions();
+            RegisterThreadPoolActions();
+            RegisterBackupActions();
+            RegisterKBActions();
+            RegisterMixedActions();
+        }
 
-            // 双管理器并发测试模式（模拟 ShardManager.Instance + KnowledgeBaseManager 同时写入默认库）
-            if (args.Any(a => a == "--test-concurrency-dual" || a == "-tcd"))
+        /// <summary>
+        /// 登记图文混合相关 action（v1.1 新增）。
+        /// 功能描述：ingest_mixed（图片 + 文本同批次入库）、recall_image（图片检索，返回相似图片 + 关联文本）、
+        /// image_get（读取入库图片的二进制，base64 返回）。
+        /// </summary>
+        public static void RegisterMixedActions()
+        {
+            // ingest_mixed: 图片 + 文本同批次入库
+            RagActionHost.Instance.Router.Register("ingest_mixed", async (request, client) =>
             {
-                await ConcurrencyTest.RunDualManagerAsync();
-                return;
-            }
+                var data = request.Data;
+                string kbId = data?.TryGetProperty("kb_id", out var kb) == true ? kb.GetString() ?? "default" : "default";
 
-            // 大分片 ingest + 备份并发测试模式（模拟用户实际遇到的文件锁定场景）
-            if (args.Any(a => a == "--test-ingest-backup" || a == "-tib"))
-            {
-                await ConcurrencyTest.RunIngestBackupAsync();
-                return;
-            }
-
-            // 并发写入测试模式
-            if (args.Any(a => a == "--test-concurrency" || a == "-tc"))
-            {
-                bool legacy = args.Any(a => a == "--legacy-backup" || a == "-lb");
-                bool noBackup = args.Any(a => a == "--no-backup" || a == "-nb");
-                await ConcurrencyTest.RunAsync(legacy, noBackup);
-                return;
-            }
-
-            // 0. Daemon 模式：检测到 --daemon 或 -d 参数时自动后台运行
-            if (args.Any(a => a == "--daemon" || a == "-d"))
-            {
-                // 检查是否已经是后台进程（通过环境变量判断）
-                if (Environment.GetEnvironmentVariable("RAG_DAEMON") != "1")
+                var texts = new List<string>();
+                if (data?.TryGetProperty("texts", out var textsEl) == true && textsEl.ValueKind == JsonValueKind.Array)
                 {
-                    var exePath = Environment.ProcessPath ?? 
-                                  Process.GetCurrentProcess().MainModule?.FileName ?? 
-                                  args[0];
-                    
-                    var otherArgs = args.Where(a => a != "--daemon" && a != "-d").ToArray();
-                    var argsStr = otherArgs.Length > 0 ? string.Join(" ", otherArgs) : "";
-                    
-                    Console.WriteLine($"[Daemon] 正在启动后台进程...");
-                    Console.WriteLine($"[Daemon] 程序路径: {exePath}");
-                    Console.WriteLine($"[Daemon] 日志文件: rag.log");
-                    
-                    var psi = new ProcessStartInfo
+                    foreach (var item in textsEl.EnumerateArray())
                     {
-                        FileName = exePath,
-                        Arguments = argsStr,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        WindowStyle = ProcessWindowStyle.Hidden,
-                        WorkingDirectory = Path.GetDirectoryName(exePath) ?? ".",
-                    };
-                    psi.EnvironmentVariables["RAG_DAEMON"] = "1";
-                    psi.EnvironmentVariables["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = 
-                        Environment.GetEnvironmentVariable("DOTNET_BUNDLE_EXTRACT_BASE_DIR") ?? "/tmp/dotnet_extract";
-                    
+                        var s = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) texts.Add(s!);
+                    }
+                }
+
+                if (data?.TryGetProperty("text", out var textEl) == true && textEl.GetString() is string single && !string.IsNullOrWhiteSpace(single))
+                {
+                    texts.Add(single);
+                }
+
+                var images = new List<MixedImageInput>();
+                if (data?.TryGetProperty("images", out var imagesEl) == true && imagesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in imagesEl.EnumerateArray())
+                    {
+                        string name = item.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                        string caption = item.TryGetProperty("caption", out var c) ? c.GetString() ?? "" : "";
+                        byte[] bytes;
+
+                        if (item.TryGetProperty("data_base64", out var b64) && b64.GetString() is string s64 && s64.Length > 0)
+                        {
+                            try
+                            {
+                                bytes = Convert.FromBase64String(s64);
+                            }
+                            catch (FormatException)
+                            {
+                                return new WsResponse
+                                {
+                                    Type = "error",
+                                    Message = $"图片 {name} 的 data_base64 不是合法的 base64",
+                                    Data = new { error_code = "IMAGE_INVALID_BASE64", name }
+                                };
+                            }
+                        }
+                        else if (item.TryGetProperty("path", out var pathEl) && pathEl.GetString() is string path && path.Length > 0)
+                        {
+                            if (!File.Exists(path))
+                            {
+                                return new WsResponse
+                                {
+                                    Type = "error",
+                                    Message = $"图片文件不存在: {path}",
+                                    Data = new { error_code = "IMAGE_FILE_NOT_FOUND", path }
+                                };
+                            }
+
+                            bytes = await File.ReadAllBytesAsync(path);
+                            if (string.IsNullOrWhiteSpace(name)) name = Path.GetFileName(path);
+                        }
+                        else
+                        {
+                            return new WsResponse
+                            {
+                                Type = "error",
+                                Message = $"图片 {name} 缺少 data_base64 或 path",
+                                Data = new { error_code = "IMAGE_SOURCE_MISSING", name }
+                            };
+                        }
+
+                        images.Add(new MixedImageInput { Name = name, Data = bytes, Caption = caption });
+                    }
+                }
+
+                var tags = new List<string>();
+                if (data?.TryGetProperty("tags", out var tagsEl) == true && tagsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in tagsEl.EnumerateArray())
+                    {
+                        var s = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) tags.Add(s!);
+                    }
+                }
+
+                var mixedRequest = new MixedIngestRequest
+                {
+                    KbId = kbId,
+                    Texts = texts,
+                    Images = images,
+                    Source = data?.TryGetProperty("source", out var src) == true ? src.GetString() ?? "direct" : "direct",
+                    Category = data?.TryGetProperty("category", out var cat) == true ? cat.GetString() ?? "" : "",
+                    Tags = tags,
+                    ChunkSize = data?.TryGetProperty("chunk_size", out var cs) == true ? cs.GetInt32() : 0,
+                    ChunkOverlap = data?.TryGetProperty("chunk_overlap", out var co) == true ? co.GetInt32() : 0,
+                    GroupId = data?.TryGetProperty("group_id", out var gid) == true ? gid.GetString() : null,
+                    Force = data?.TryGetProperty("force", out var force) == true && force.GetBoolean()
+                };
+
+                await client.SendProgressAsync("ingest_mixed", $"开始图文混合入库：文本 {texts.Count} 段，图片 {images.Count} 张");
+
+                var result = await MixedService.Instance.IngestMixedAsync(mixedRequest, client);
+
+                return new WsResponse
+                {
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        error_code = result.ErrorCode,
+                        kb_id = result.KbId,
+                        group_id = result.GroupId,
+                        text_chunks = result.TextChunks,
+                        text_inserted = result.TextInserted,
+                        text_skipped = result.TextSkipped,
+                        image_inserted = result.ImageInserted,
+                        elapsed_ms = result.ElapsedMs,
+                        entries = result.Entries.Select(e => new
+                        {
+                            id = e.Id,
+                            shard = e.Shard,
+                            kind = e.Kind,
+                            group_id = e.GroupId,
+                            vector_dim = e.VectorDim,
+                            text_length = e.TextLength,
+                            chunk_index = e.ChunkIndex,
+                            total_chunks = e.TotalChunks,
+                            image_name = e.ImageName,
+                            image_mime = e.ImageMime,
+                            image_width = e.ImageWidth,
+                            image_height = e.ImageHeight,
+                            image_bytes = e.ImageBytes
+                        })
+                    }
+                };
+            });
+
+            // recall_image: 图片检索（只检索图片向量），返回相似图片 + 关联文本
+            RagActionHost.Instance.Router.Register("recall_image", async (request, client) =>
+            {
+                var data = request.Data;
+                string kbId = data?.TryGetProperty("kb_id", out var kb) == true ? kb.GetString() ?? "default" : "default";
+                int topK = data?.TryGetProperty("top_k", out var tk) == true ? tk.GetInt32() : ConfigManager.Instance.Config.Service.RecallTopK;
+                float threshold = data?.TryGetProperty("threshold", out var th) == true ? (float)th.GetDouble() : 0f;
+                int maxRelatedTexts = data?.TryGetProperty("max_related_texts", out var mr) == true ? mr.GetInt32() : 0;
+                bool includeImageData = data?.TryGetProperty("include_image_data", out var iid) == true && iid.GetBoolean();
+
+                List<string>? tags = null;
+                if (data?.TryGetProperty("tags", out var tagsEl) == true && tagsEl.ValueKind == JsonValueKind.Array)
+                {
+                    tags = new List<string>();
+                    foreach (var item in tagsEl.EnumerateArray())
+                    {
+                        var s = item.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) tags.Add(s!);
+                    }
+                }
+
+                string name = data?.TryGetProperty("name", out var nm) == true ? nm.GetString() ?? "" : "";
+                byte[] bytes;
+                if (data?.TryGetProperty("data_base64", out var b64) == true && b64.GetString() is string s64 && s64.Length > 0)
+                {
                     try
                     {
-                        var proc = Process.Start(psi);
-                        if (proc != null)
-                        {
-                            Console.WriteLine($"[Daemon] ✅ 后台进程已启动 (PID: {proc.Id})");
-                            Console.WriteLine($"[Daemon] 查看日志: tail -f rag.log");
-                            Console.WriteLine($"[Daemon] 停止服务: kill {proc.Id}");
-                        }
+                        bytes = Convert.FromBase64String(s64);
                     }
-                    catch (Exception ex)
+                    catch (FormatException)
                     {
-                        Console.WriteLine($"[Daemon] ❌ 启动后台进程失败: {ex.Message}");
-                        Environment.Exit(1);
+                        return new WsResponse
+                        {
+                            Type = "error",
+                            Message = "data_base64 不是合法的 base64",
+                            Data = new { error_code = "IMAGE_INVALID_BASE64" }
+                        };
                     }
-                    
-                    // 前台进程退出
-                    return;
+                }
+                else if (data?.TryGetProperty("path", out var pathEl) == true && pathEl.GetString() is string path && path.Length > 0)
+                {
+                    if (!File.Exists(path))
+                    {
+                        return new WsResponse
+                        {
+                            Type = "error",
+                            Message = $"图片文件不存在: {path}",
+                            Data = new { error_code = "IMAGE_FILE_NOT_FOUND", path }
+                        };
+                    }
+
+                    bytes = await File.ReadAllBytesAsync(path);
+                    if (string.IsNullOrWhiteSpace(name)) name = Path.GetFileName(path);
                 }
                 else
                 {
-                    Console.WriteLine("[Daemon] 已是后台进程，正常启动");
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = "缺少查询图片：需要 data_base64 或 path",
+                        Data = new { error_code = "IMAGE_SOURCE_MISSING" }
+                    };
                 }
-            }
-            
-            // 密码重置：--reset-password <新密码> 或 --reset-password (清空密码)
-            if (args.Any(a => a == "--reset-password" || a == "-rp"))
-            {
-                ConfigManager.Instance.Initialize();
-                var rpIndex = Array.FindIndex(args, a => a == "--reset-password" || a == "-rp");
-                string? newPassword = (rpIndex + 1 < args.Length && !args[rpIndex + 1].StartsWith("-")) ? args[rpIndex + 1] : null;
 
-                if (newPassword != null && newPassword.Length >= 4)
+                await client.SendProgressAsync("recall_image", $"正在检索相似图片（kb={kbId}, topK={topK}）...");
+
+                var result = await MixedService.Instance.RecallImageAsync(kbId, bytes, name, topK, threshold, tags, maxRelatedTexts, client);
+
+                return new WsResponse
                 {
-                    ConfigManager.Instance.Config.WebUI!.PasswordHash = Sha256Hash(newPassword);
-                    ConfigManager.Instance.SaveConfigPublic();
-                    Console.WriteLine($"[Auth] ✅ 密码已重置为新密码");
-                }
-                else if (newPassword != null && newPassword.Length < 4)
+                    Type = result.Success ? "response" : "error",
+                    Message = result.Message,
+                    Data = new
+                    {
+                        success = result.Success,
+                        error_code = result.ErrorCode,
+                        kb_id = result.KbId,
+                        query_name = result.QueryName,
+                        query_dim = result.QueryDim,
+                        embedder = MixedService.Instance.Embedder.Name,
+                        total = result.Results.Count,
+                        elapsed_ms = result.ElapsedMs,
+                        results = result.Results.Select(r =>
+                        {
+                            string? imageBase64 = null;
+                            if (includeImageData)
+                            {
+                                var imageBytes = RagHttpApi.GetImageBytes(kbId, r.Id, out _);
+                                imageBase64 = imageBytes != null ? Convert.ToBase64String(imageBytes) : null;
+                            }
+
+                            return new
+                            {
+                                id = r.Id,
+                                shard_id = r.ShardId,
+                                score = Math.Round(r.Score, 4),
+                                group_id = r.GroupId,
+                                source = r.Source,
+                                tags = r.Tags,
+                                image = new
+                                {
+                                    name = r.ImageName,
+                                    mime = r.ImageMime,
+                                    width = r.ImageWidth,
+                                    height = r.ImageHeight,
+                                    bytes = r.ImageBytes,
+                                    caption = r.Caption,
+                                    url = $"/api/rag/image?kb_id={Uri.EscapeDataString(kbId)}&entry_id={r.Id}",
+                                    data_base64 = imageBase64
+                                },
+                                texts = r.Texts.Select(t => new
+                                {
+                                    id = t.Id,
+                                    text = t.Text,
+                                    source = t.Source,
+                                    tags = t.Tags,
+                                    chunk_index = t.ChunkIndex,
+                                    total_chunks = t.TotalChunks,
+                                    timestamp = t.Timestamp
+                                }).ToList()
+                            };
+                        }).ToList()
+                    }
+                };
+            });
+
+            // image_get: 读取入库图片的二进制（base64）
+            RagActionHost.Instance.Router.Register("image_get", (request, client) =>
+            {
+                var data = request.Data;
+                string kbId = data?.TryGetProperty("kb_id", out var kb) == true ? kb.GetString() ?? "default" : "default";
+                string entryId = data?.TryGetProperty("entry_id", out var eid) == true ? eid.GetString() ?? "" : "";
+
+                if (string.IsNullOrWhiteSpace(entryId))
                 {
-                    Console.WriteLine("[Auth] ❌ 密码至少4位，重置失败");
-                    Environment.Exit(1);
-                    return;
+                    return Task.FromResult(new WsResponse { Type = "error", Message = "缺少 entry_id 参数" });
                 }
-                else
+
+                var bytes = RagHttpApi.GetImageBytes(kbId, entryId, out var mime);
+                if (bytes == null)
                 {
-                    ConfigManager.Instance.Config.WebUI!.PasswordHash = "";
-                    ConfigManager.Instance.SaveConfigPublic();
-                    Console.WriteLine("[Auth] ✅ 密码已清空，下次访问将进入首次设置模式");
+                    return Task.FromResult(new WsResponse
+                    {
+                        Type = "error",
+                        Message = $"图片不存在或已删除: {entryId}",
+                        Data = new { error_code = "IMAGE_NOT_FOUND", kb_id = kbId, entry_id = entryId }
+                    });
                 }
-                Environment.Exit(0);
-                return;
-            }
 
-            // 1. 初始化配置
-            ConfigManager.Instance.Initialize();
-
-            // 2. 初始化知识库管理器（自动初始化默认知识库）
-            var kbMgr = KnowledgeBaseManager.Instance;
-            _ = kbMgr.GetShardManager("default");
-
-            // 2.5. 启动向量缓存空闲监控（按需加载 + 自动注销）
-            VectorMemoryCache.StartIdleMonitor();
-
-            // 3. 注册词嵌入相关 Action
-            RegisterEmbeddingActions();
-
-            // 4. 注册重排序相关 Action
-            RegisterRerankActions();
-
-            // 5. 注册配置管理 Action
-            RegisterConfigActions();
-
-            // 6. 注册入库与分片管理 Action
-            RegisterIngestActions();
-
-            // 6.5. 注册非结构化文件处理 Action
-            RegisterUnstructuredActions();
-
-            // 7. 注册向量召回检索 Action
-            RegisterRecallActions();
-
-            // 8. 注册线程管理器 Action
-            RegisterThreadPoolActions();
-
-            // 9. 注册 Alist 备份 Action
-            RegisterBackupActions();
-
-            // 9.2. 注册知识库管理 Action
-            RegisterKBActions();
-
-            // 9.5. 启动自动备份调度器（如果配置了 Alist）
-            _ = StartBackupScheduler();
-
-            // 10. 启动 WebSocket 服务
-            try
-            {
-                await WsServer.Instance.StartAsync();
-            }
-            catch (SocketException ex)
-            {
-                Console.WriteLine($"[FATAL] WebSocket 服务启动失败: {ex.Message}");
-                Console.WriteLine("[HINT]  可能原因：");
-                Console.WriteLine("       1. RAG_WS_PORT 端口被其它进程占用（用 netstat -ano | findstr <port> 查占用）");
-                Console.WriteLine("       2. RAG_WS_IP=0.0.0.0 但当前用户无 bind 权限");
-                Console.WriteLine("       3. 配置文件中 service.ws_port / service.ws_ip 与环境变量冲突");
-                Console.WriteLine("[HINT]  修改 config.json 后重试，或临时禁用网络驱动后启动");
-                return;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[FATAL] 启动异常: {ex.GetType().Name}: {ex.Message}");
-                Console.WriteLine($"[HINT] 详细堆栈:");
-                Console.WriteLine(ex.StackTrace);
-                Console.WriteLine("[HINT] 如 embedding/rerank 错误，请检查 /api/config 中的 RAG_EMBEDDING_* 参数是否正确");
-                return;
-            }
-
-            // 9. 主线程保持运行，输入 quit 可退出
-            Console.WriteLine("输入 quit 退出程序...");
-            while (true)
-            {
-                string? input = Console.ReadLine();
-                if (input?.Trim().ToLower() == "quit")
-                    break;
-            }
-
-            // 10. 优雅关闭
-            await WsServer.Instance.StopAsync();
-            Console.WriteLine("程序已退出。");
+                return Task.FromResult(new WsResponse
+                {
+                    Type = "response",
+                    Message = $"图片读取成功（{bytes.Length} 字节）",
+                    Data = new
+                    {
+                        kb_id = kbId,
+                        entry_id = entryId,
+                        mime,
+                        bytes = bytes.Length,
+                        data_base64 = Convert.ToBase64String(bytes)
+                    }
+                });
+            });
         }
 
         /// <summary>
@@ -231,9 +365,9 @@ namespace rag库
         private static void RegisterEmbeddingActions()
         {
             // test_embedding: 测试词嵌入接口连接
-            WsServer.Instance.Router.Register("test_embedding", async (request, client) =>
+            RagActionHost.Instance.Router.Register("test_embedding", async (request, client) =>
             {
-                Console.WriteLine("[Action] test_embedding: 测试词嵌入接口连接");
+                RagLog.WriteLine("[Action] test_embedding: 测试词嵌入接口连接");
                 await client.SendProgressAsync("test_embedding", "正在测试词嵌入接口...");
 
                 var result = await EmbeddingService.Instance.TestConnectionAsync();
@@ -254,7 +388,7 @@ namespace rag库
             });
 
             // embedding: 获取文本向量
-            WsServer.Instance.Router.Register("embedding", async (request, client) =>
+            RagActionHost.Instance.Router.Register("embedding", async (request, client) =>
             {
                 var text = request.Data?.GetProperty("text").GetString() ?? "";
 
@@ -267,7 +401,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] embedding: 获取文本向量 (长度: {text.Length})");
+                RagLog.WriteLine($"[Action] embedding: 获取文本向量 (长度: {text.Length})");
                 await client.SendProgressAsync("embedding", "正在生成向量...");
 
                 try
@@ -297,7 +431,7 @@ namespace rag库
             });
 
             // embedding_batch: 批量获取文本向量
-            WsServer.Instance.Router.Register("embedding_batch", async (request, client) =>
+            RagActionHost.Instance.Router.Register("embedding_batch", async (request, client) =>
             {
                 var textsElement = request.Data?.GetProperty("texts");
                 if (textsElement == null || textsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
@@ -328,7 +462,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] embedding_batch: 批量生成向量 (数量: {texts.Count})");
+                RagLog.WriteLine($"[Action] embedding_batch: 批量生成向量 (数量: {texts.Count})");
                 await client.SendProgressAsync("embedding_batch", $"正在生成 {texts.Count} 个向量...");
 
                 try
@@ -364,9 +498,9 @@ namespace rag库
         private static void RegisterRerankActions()
         {
             // test_rerank: 测试重排序接口连接
-            WsServer.Instance.Router.Register("test_rerank", async (request, client) =>
+            RagActionHost.Instance.Router.Register("test_rerank", async (request, client) =>
             {
-                Console.WriteLine("[Action] test_rerank: 测试重排序接口连接");
+                RagLog.WriteLine("[Action] test_rerank: 测试重排序接口连接");
                 await client.SendProgressAsync("test_rerank", "正在测试重排序接口...");
 
                 var result = await RerankService.Instance.TestConnectionAsync();
@@ -378,6 +512,8 @@ namespace rag库
                     Data = new
                     {
                         success = result.Success,
+                        configured = RerankService.IsConfigured(out var notConfiguredReason),
+                        reason = result.Success ? "" : notConfiguredReason,
                         provider = result.Provider,
                         api_url = result.ApiUrl,
                         model_name = result.ModelName,
@@ -387,7 +523,7 @@ namespace rag库
             });
 
             // rerank: 对文档进行重排序
-            WsServer.Instance.Router.Register("rerank", async (request, client) =>
+            RagActionHost.Instance.Router.Register("rerank", async (request, client) =>
             {
                 var query = request.Data?.GetProperty("query").GetString() ?? "";
                 var documentsElement = request.Data?.GetProperty("documents");
@@ -431,7 +567,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] rerank: 重排序 (查询: {query}, 文档数: {documents.Count})");
+                RagLog.WriteLine($"[Action] rerank: 重排序 (查询: {query}, 文档数: {documents.Count})");
                 await client.SendProgressAsync("rerank", $"正在对 {documents.Count} 个文档进行重排序...");
 
                 try
@@ -447,6 +583,7 @@ namespace rag库
                             query = query,
                             document_count = documents.Count,
                             result_count = results.Count,
+                            configured = true,
                             results = results.Select(r => new
                             {
                                 index = r.Index,
@@ -456,12 +593,22 @@ namespace rag库
                         }
                     };
                 }
+                catch (RerankNotConfiguredException ex)
+                {
+                    return new WsResponse
+                    {
+                        Type = "error",
+                        Message = ex.Message,
+                        Data = new { configured = false, reason = ex.Message, error_code = "RERANK_NOT_CONFIGURED" }
+                    };
+                }
                 catch (Exception ex)
                 {
                     return new WsResponse
                     {
                         Type = "error",
-                        Message = $"重排序失败: {ex.Message}"
+                        Message = $"重排序失败: {ex.Message}",
+                        Data = new { configured = true, error_code = "RERANK_FAILED" }
                     };
                 }
             });
@@ -473,9 +620,9 @@ namespace rag库
         private static void RegisterConfigActions()
         {
             // get_config: 获取当前完整配置
-            WsServer.Instance.Router.Register("get_config", async (request, client) =>
+            RagActionHost.Instance.Router.Register("get_config", async (request, client) =>
             {
-                Console.WriteLine("[Action] get_config: 获取当前配置");
+                RagLog.WriteLine("[Action] get_config: 获取当前配置");
 
                 var config = ConfigManager.Instance.Config;
                 return new WsResponse
@@ -493,7 +640,16 @@ namespace rag库
                             rerank_provider = config.Model.RerankProvider,
                             rerank_api_url = config.Model.RerankApiUrl,
                             rerank_api_key = config.Model.RerankApiKey,
-                            rerank_model_name = config.Model.RerankModelName
+                            rerank_model_name = config.Model.RerankModelName,
+                            embedding_configured = !string.IsNullOrWhiteSpace(config.Model.EmbeddingApiUrl),
+                            rerank_configured = RerankService.IsConfigured(out _)
+                        },
+                        image = new
+                        {
+                            max_width = RagSystem.Image.ImageLimits.MaxWidth,
+                            max_height = RagSystem.Image.ImageLimits.MaxHeight,
+                            embedder = MixedService.Instance.Embedder.Name,
+                            vector_dimension = MixedService.Instance.Embedder.Dimension
                         },
                         service = new
                         {
@@ -505,16 +661,26 @@ namespace rag库
                             recall_temperature = config.Service.RecallTemperature,
                             recall_similarity_threshold = config.Service.RecallSimilarityThreshold,
                             chunk_size = config.Service.ChunkSize,
-                            chunk_overlap = config.Service.ChunkOverlap
+                            chunk_overlap = config.Service.ChunkOverlap,
+                            // Alist 备份配置：密钥不回传，只给出是否已配置
+                            alist_api_url = config.Service.AlistApiUrl,
+                            alist_username = config.Service.AlistUsername,
+                            alist_token = "",
+                            alist_password = "",
+                            alist_token_configured = !string.IsNullOrEmpty(config.Service.AlistToken),
+                            alist_password_configured = !string.IsNullOrEmpty(config.Service.AlistPassword),
+                            alist_backup_storage_name = config.Service.AlistBackupStorageName,
+                            alist_backup_remote_path = config.Service.AlistBackupRemotePath,
+                            alist_backup_interval_hours = config.Service.AlistBackupIntervalHours
                         }
                     }
                 };
             });
 
             // update_config: 更新配置并保存
-            WsServer.Instance.Router.Register("update_config", async (request, client) =>
+            RagActionHost.Instance.Router.Register("update_config", async (request, client) =>
             {
-                Console.WriteLine("[Action] update_config: 更新配置");
+                RagLog.WriteLine("[Action] update_config: 更新配置");
 
                 if (request.Data == null)
                 {
@@ -537,6 +703,57 @@ namespace rag库
                     Message = result
                 };
             });
+
+            // get_env_descriptions: 配置项说明（供 Web 页面渲染配置表单）
+            RagActionHost.Instance.Router.Register("get_env_descriptions", (request, client) =>
+            {
+                return Task.FromResult(new WsResponse
+                {
+                    Type = "response",
+                    Message = "配置项说明",
+                    Data = new { env_descriptions = GetEnvDescriptions() }
+                });
+            });
+        }
+
+        /// <summary>
+        /// 配置项说明列表。
+        /// 功能描述：与 config.json 字段一一对应；path 指向 get_config 返回结构中的位置（model.xxx / service.xxx）。
+        /// </summary>
+        /// <returns>配置项说明列表。</returns>
+        private static List<Dictionary<string, string>> GetEnvDescriptions()
+        {
+            return new List<Dictionary<string, string>>
+            {
+                // ===== 词嵌入 =====
+                new() { ["key"] = "RAG_EMBEDDING_PROVIDER", ["path"] = "model.embedding_provider", ["group"] = "词嵌入", ["label"] = "嵌入服务提供方", ["desc"] = "词嵌入模型服务类型；openai=OpenAI兼容协议（硅基流动/OpenAI/DeepSeek/智谱等）；bailian=阿里云百炼；ollama=本地Ollama", ["default"] = "ollama", ["options"] = "ollama,bailian,openai,siliconflow" },
+                new() { ["key"] = "RAG_EMBEDDING_API_URL", ["path"] = "model.embedding_api_url", ["group"] = "词嵌入", ["label"] = "嵌入 API 地址", ["desc"] = "词嵌入服务的完整 API URL（OpenAI兼容填 /v1/embeddings 结尾的地址）", ["default"] = "http://127.0.0.1:11434/api/embeddings" },
+                new() { ["key"] = "RAG_EMBEDDING_API_KEY", ["path"] = "model.embedding_api_key", ["group"] = "词嵌入", ["label"] = "嵌入 API 密钥", ["desc"] = "词嵌入服务的认证密钥（百炼/siliconflow/openai 都需要）", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_EMBEDDING_MODEL_NAME", ["path"] = "model.embedding_model_name", ["group"] = "词嵌入", ["label"] = "嵌入模型名称", ["desc"] = "使用的词嵌入模型名称（硅基流动常用 BAAI/bge-m3；OpenAI 用 text-embedding-3-small）", ["default"] = "nomic-embed-text" },
+                // ===== 重排序 =====
+                new() { ["key"] = "RAG_RERANK_PROVIDER", ["path"] = "model.rerank_provider", ["group"] = "重排序", ["label"] = "重排序服务提供方", ["desc"] = "重排序模型服务类型；openai=OpenAI兼容协议（硅基流动/Cohere/Jina）；bailian=阿里云百炼；ollama=本地Ollama。留空表示未配置，检索时自动降级", ["default"] = "", ["options"] = "ollama,bailian,openai,siliconflow,cohere" },
+                new() { ["key"] = "RAG_RERANK_API_URL", ["path"] = "model.rerank_api_url", ["group"] = "重排序", ["label"] = "重排序 API 地址", ["desc"] = "重排序服务的完整 API URL（OpenAI兼容填 /v1/rerank 结尾的地址）", ["default"] = "" },
+                new() { ["key"] = "RAG_RERANK_API_KEY", ["path"] = "model.rerank_api_key", ["group"] = "重排序", ["label"] = "重排序 API 密钥", ["desc"] = "重排序服务的认证密钥", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_RERANK_MODEL_NAME", ["path"] = "model.rerank_model_name", ["group"] = "重排序", ["label"] = "重排序模型名称", ["desc"] = "使用的重排序模型名称（硅基流动常用 BAAI/bge-reranker-v2-m3）", ["default"] = "" },
+                // ===== 服务基础 =====
+                new() { ["key"] = "RAG_VECTOR_DB_SHARD_THRESHOLD", ["path"] = "service.vector_db_shard_threshold", ["group"] = "服务", ["label"] = "分片阈值", ["desc"] = "向量库每个分片的最大条目数，超过后自动创建新分片", ["default"] = "100000", ["type"] = "number" },
+                new() { ["key"] = "RAG_BACKUP_INTERVAL_HOURS", ["path"] = "service.backup_interval_hours", ["group"] = "服务", ["label"] = "备份周期（小时）", ["desc"] = "自动备份的时间间隔", ["default"] = "24", ["type"] = "number" },
+                // ===== 检索 =====
+                new() { ["key"] = "RAG_RECALL_TOP_K", ["path"] = "service.recall_top_k", ["group"] = "检索", ["label"] = "召回条数", ["desc"] = "向量检索返回的最相似结果数量", ["default"] = "5", ["type"] = "number" },
+                new() { ["key"] = "RAG_RECALL_TEMPERATURE", ["path"] = "service.recall_temperature", ["group"] = "检索", ["label"] = "温度值", ["desc"] = "控制检索结果的多样性（越高结果越多样）", ["default"] = "0.7", ["type"] = "number" },
+                new() { ["key"] = "RAG_RECALL_SIMILARITY_THRESHOLD", ["path"] = "service.recall_similarity_threshold", ["group"] = "检索", ["label"] = "相似度阈值", ["desc"] = "低于此阈值的结果将被过滤", ["default"] = "0.5", ["type"] = "number" },
+                // ===== 分块 =====
+                new() { ["key"] = "RAG_CHUNK_SIZE", ["path"] = "service.chunk_size", ["group"] = "分块", ["label"] = "分块大小", ["desc"] = "文本分块的字符数", ["default"] = "500", ["type"] = "number" },
+                new() { ["key"] = "RAG_CHUNK_OVERLAP", ["path"] = "service.chunk_overlap", ["group"] = "分块", ["label"] = "分块重叠", ["desc"] = "相邻分块之间的重叠字符数", ["default"] = "50", ["type"] = "number" },
+                // ===== Alist备份 =====
+                new() { ["key"] = "RAG_ALIST_API_URL", ["path"] = "service.alist_api_url", ["group"] = "Alist备份", ["label"] = "Alist API 地址", ["desc"] = "Alist 网盘服务的 API 基础 URL", ["default"] = "http://127.0.0.1:5244/api" },
+                new() { ["key"] = "RAG_ALIST_TOKEN", ["path"] = "service.alist_token", ["group"] = "Alist备份", ["label"] = "Alist Token", ["desc"] = "Alist 服务的认证令牌（若已配置用户名/密码则可留空，系统会自动登录获取）", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_ALIST_USERNAME", ["path"] = "service.alist_username", ["group"] = "Alist备份", ["label"] = "Alist 用户名", ["desc"] = "Alist 账号用户名（用于自动获取 Token，优先级低于 Token）", ["default"] = "" },
+                new() { ["key"] = "RAG_ALIST_PASSWORD", ["path"] = "service.alist_password", ["group"] = "Alist备份", ["label"] = "Alist 密码", ["desc"] = "Alist 账号密码", ["default"] = "", ["type"] = "password" },
+                new() { ["key"] = "RAG_ALIST_BACKUP_STORAGE_NAME", ["path"] = "service.alist_backup_storage_name", ["group"] = "Alist备份", ["label"] = "备份存储名", ["desc"] = "Alist 中用于备份的存储驱动名称", ["default"] = "rag_backup" },
+                new() { ["key"] = "RAG_ALIST_BACKUP_REMOTE_PATH", ["path"] = "service.alist_backup_remote_path", ["group"] = "Alist备份", ["label"] = "远程备份路径", ["desc"] = "Alist 中备份文件的存放路径", ["default"] = "/rag_backup" },
+                new() { ["key"] = "RAG_ALIST_BACKUP_INTERVAL_HOURS", ["path"] = "service.alist_backup_interval_hours", ["group"] = "Alist备份", ["label"] = "Alist备份周期", ["desc"] = "自动备份到 Alist 的时间间隔（小时）", ["default"] = "24", ["type"] = "number" },
+            };
         }
 
         /// <summary>
@@ -547,22 +764,22 @@ namespace rag库
             // === 别名：前端 webui 调用的别名（指向标准 action）===
 
             // ingest_text → ingest（前端 webui.html submitIngestText 用）
-            WsServer.Instance.Router.Register("ingest_text", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest_text", async (request, client) =>
             {
-                Console.WriteLine("[Action] ingest_text → alias to ingest");
+                RagLog.WriteLine("[Action] ingest_text → alias to ingest");
                 var fakeReq = new RagSystem.Ws.WsRequest
                 {
                     Action = "ingest",
                     Data = request.Data,
                     RequestId = request.RequestId
                 };
-                return await (await Task.FromResult(RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var h) ? h! : (req, c) => Task.FromResult(new WsResponse { Type = "error", Message = "ingest handler missing" })))(fakeReq, client);
+                return await (await Task.FromResult(RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("ingest", out var h) ? h! : (req, c) => Task.FromResult(new WsResponse { Type = "error", Message = "ingest handler missing" })))(fakeReq, client);
             });
 
             // ingest_file → ingest（前端 webui.html submitIngestFiles 用，逐条走 ingest）
-            WsServer.Instance.Router.Register("ingest_file", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest_file", async (request, client) =>
             {
-                Console.WriteLine("[Action] ingest_file → alias to ingest");
+                RagLog.WriteLine("[Action] ingest_file → alias to ingest");
                 // 兼容两种字段名
                 if (request.Data.HasValue && !request.Data.Value.TryGetProperty("text", out _) &&
                     request.Data.Value.TryGetProperty("content", out var contentEl))
@@ -580,34 +797,34 @@ namespace rag库
                         Data = newDoc.RootElement,
                         RequestId = request.RequestId
                     };
-                    if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var h) && h != null)
+                    if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("ingest", out var h) && h != null)
                         return await h(fakeReq, client);
                 }
                 var fallback = new RagSystem.Ws.WsRequest { Action = "ingest", Data = request.Data, RequestId = request.RequestId };
-                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest", out var hf) && hf != null)
+                if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("ingest", out var hf) && hf != null)
                     return await hf(fallback, client);
                 return new WsResponse { Type = "error", Message = "ingest handler missing" };
             });
 
             // ingest_files → ingest_batch（前端监听器看到的旧名字）
-            WsServer.Instance.Router.Register("ingest_files", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest_files", async (request, client) =>
             {
-                Console.WriteLine("[Action] ingest_files → alias to ingest_batch");
+                RagLog.WriteLine("[Action] ingest_files → alias to ingest_batch");
                 var fakeReq = new RagSystem.Ws.WsRequest
                 {
                     Action = "ingest_batch",
                     Data = request.Data,
                     RequestId = request.RequestId
                 };
-                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("ingest_batch", out var h) && h != null)
+                if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("ingest_batch", out var h) && h != null)
                     return await h(fakeReq, client);
                 return new WsResponse { Type = "error", Message = "ingest_batch handler missing" };
             });
 
             // extract_keywords → keyword_search + extract_only=true
-            WsServer.Instance.Router.Register("extract_keywords", async (request, client) =>
+            RagActionHost.Instance.Router.Register("extract_keywords", async (request, client) =>
             {
-                Console.WriteLine("[Action] extract_keywords → alias to keyword_search(extract_only=true)");
+                RagLog.WriteLine("[Action] extract_keywords → alias to keyword_search(extract_only=true)");
                 // 复制 data 并强制 extract_only=true；同时兼容前端传入的 text 字段
                 System.Text.Json.JsonElement newData;
                 if (request.Data.HasValue)
@@ -631,7 +848,7 @@ namespace rag库
                     newData = System.Text.Json.JsonDocument.Parse("{\"query\":\"\",\"extract_only\":true}").RootElement;
                 }
                 var fakeReq = new RagSystem.Ws.WsRequest { Action = "keyword_search", Data = newData, RequestId = request.RequestId };
-                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("keyword_search", out var h) && h != null)
+                if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("keyword_search", out var h) && h != null)
                 {
                     var resp = await h(fakeReq, client);
                     // 把 data.keywords 提取出来放在顶层（前端监听器 1493 行期望 data.keywords）
@@ -655,27 +872,27 @@ namespace rag库
             });
 
             // parse_and_ingest → file_ingest（前端监听器看到的旧名字）
-            WsServer.Instance.Router.Register("parse_and_ingest", async (request, client) =>
+            RagActionHost.Instance.Router.Register("parse_and_ingest", async (request, client) =>
             {
-                Console.WriteLine("[Action] parse_and_ingest → alias to file_ingest");
+                RagLog.WriteLine("[Action] parse_and_ingest → alias to file_ingest");
                 var fakeReq = new RagSystem.Ws.WsRequest { Action = "file_ingest", Data = request.Data, RequestId = request.RequestId };
-                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("file_ingest", out var h) && h != null)
+                if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("file_ingest", out var h) && h != null)
                     return await h(fakeReq, client);
                 return new WsResponse { Type = "error", Message = "file_ingest handler missing" };
             });
 
             // delete_entry → db_delete_entry
-            WsServer.Instance.Router.Register("delete_entry", async (request, client) =>
+            RagActionHost.Instance.Router.Register("delete_entry", async (request, client) =>
             {
-                Console.WriteLine("[Action] delete_entry → alias to db_delete_entry");
+                RagLog.WriteLine("[Action] delete_entry → alias to db_delete_entry");
                 var fakeReq = new RagSystem.Ws.WsRequest { Action = "db_delete_entry", Data = request.Data, RequestId = request.RequestId };
-                if (RagSystem.Ws.WsServer.Instance.Router.TryGetHandler("db_delete_entry", out var h) && h != null)
+                if (RagSystem.Ws.RagActionHost.Instance.Router.TryGetHandler("db_delete_entry", out var h) && h != null)
                     return await h(fakeReq, client);
                 return new WsResponse { Type = "error", Message = "db_delete_entry handler missing" };
             });
 
             // ingest: 单条文本入库（自动分块）
-            WsServer.Instance.Router.Register("ingest", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest", async (request, client) =>
             {
                 var text = request.Data?.TryGetProperty("text", out var t) == true
                     ? t.GetString() ?? "" : "";
@@ -714,7 +931,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] ingest: 文本入库 (kb={kbId}, 长度={text.Length}, 来源={source}, tags={tags?.Count ?? 0}, chunk_size={chunkSize}, chunk_overlap={chunkOverlap})");
+                RagLog.WriteLine($"[Action] ingest: 文本入库 (kb={kbId}, 长度={text.Length}, 来源={source}, tags={tags?.Count ?? 0}, chunk_size={chunkSize}, chunk_overlap={chunkOverlap})");
                 await client.SendProgressAsync("ingest", $"开始入库，文本长度: {text.Length}");
 
                 // 检查 embedding 指纹冲突：换模型会导致旧数据无法检索
@@ -784,7 +1001,7 @@ namespace rag库
             });
 
             // ingest_batch: 批量独立文本入库
-            WsServer.Instance.Router.Register("ingest_batch", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest_batch", async (request, client) =>
             {
                 var textsElement = request.Data?.TryGetProperty("texts", out var te) == true ? te : (System.Text.Json.JsonElement?)null;
                 if (textsElement == null || textsElement.Value.ValueKind != System.Text.Json.JsonValueKind.Array)
@@ -812,7 +1029,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] ingest_batch: 批量入库 (数量={texts.Count})");
+                RagLog.WriteLine($"[Action] ingest_batch: 批量入库 (数量={texts.Count})");
                 await client.SendProgressAsync("ingest_batch", $"开始批量入库，共 {texts.Count} 条");
 
                 try
@@ -850,7 +1067,7 @@ namespace rag库
             });
 
             // ingest_single: 单条文本直接入库（不分块）
-            WsServer.Instance.Router.Register("ingest_single", async (request, client) =>
+            RagActionHost.Instance.Router.Register("ingest_single", async (request, client) =>
             {
                 var text = request.Data?.TryGetProperty("text", out var t) == true
                     ? t.GetString() ?? "" : "";
@@ -864,7 +1081,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] ingest_single: 单条入库 (长度={text.Length})");
+                RagLog.WriteLine($"[Action] ingest_single: 单条入库 (长度={text.Length})");
 
                 try
                 {
@@ -901,11 +1118,11 @@ namespace rag库
             });
 
             // db_status: 获取数据库状态（支持 kb_id="all" 聚合所有知识库）
-            WsServer.Instance.Router.Register("db_status", async (request, client) =>
+            RagActionHost.Instance.Router.Register("db_status", async (request, client) =>
             {
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
-                Console.WriteLine($"[Action] db_status: 获取数据库状态 (kb={kbId})");
+                RagLog.WriteLine($"[Action] db_status: 获取数据库状态 (kb={kbId})");
 
                 if (kbId == "all")
                 {
@@ -951,7 +1168,7 @@ namespace rag库
                         }
                         catch (Exception ex)
                         {
-                            Console.WriteLine($"[db_status] 聚合知识库 {kbItem.Id} 状态失败: {ex.Message}");
+                            RagLog.WriteLine($"[db_status] 聚合知识库 {kbItem.Id} 状态失败: {ex.Message}");
                         }
                     }
 
@@ -1014,11 +1231,11 @@ namespace rag库
             });
 
             // db_index: 获取主索引详情
-            WsServer.Instance.Router.Register("db_index", async (request, client) =>
+            RagActionHost.Instance.Router.Register("db_index", async (request, client) =>
             {
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
-                Console.WriteLine($"[Action] db_index: 获取主索引 (kb={kbId})");
+                RagLog.WriteLine($"[Action] db_index: 获取主索引 (kb={kbId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                 if (shardMgr == null)
@@ -1046,7 +1263,7 @@ namespace rag库
             });
 
             // db_delete: 软删除条目
-            WsServer.Instance.Router.Register("db_delete", async (request, client) =>
+            RagActionHost.Instance.Router.Register("db_delete", async (request, client) =>
             {
                 var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
                     ? si.GetString() ?? "" : "";
@@ -1055,21 +1272,30 @@ namespace rag库
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
 
-                if (string.IsNullOrWhiteSpace(shardId) || string.IsNullOrWhiteSpace(entryId))
+                if (string.IsNullOrWhiteSpace(entryId))
                 {
                     return new WsResponse
                     {
                         Type = "error",
-                        Message = "缺少 shard_id 或 entry_id 参数"
+                        Message = "缺少 entry_id 参数"
                     };
                 }
 
-                Console.WriteLine($"[Action] db_delete: 软删除 (kb={kbId}, 分片={shardId}, 条目={entryId})");
+                RagLog.WriteLine($"[Action] db_delete: 软删除 (kb={kbId}, 分片={shardId}, 条目={entryId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                 if (shardMgr == null)
                 {
                     return new WsResponse { Type = "error", Message = $"知识库不存在: {kbId}" };
+                }
+
+                // 未指定分片时自动在所有分片中定位该条目
+                if (string.IsNullOrWhiteSpace(shardId))
+                {
+                    if (!shardMgr.TryLocateEntry(entryId, out shardId, out _))
+                    {
+                        return new WsResponse { Type = "error", Message = "未找到该条目" };
+                    }
                 }
 
                 bool ok = shardMgr.SoftDelete(shardId, entryId);
@@ -1082,7 +1308,7 @@ namespace rag库
             });
 
             // db_rebuild: 重建分片索引
-            WsServer.Instance.Router.Register("db_rebuild", async (request, client) =>
+            RagActionHost.Instance.Router.Register("db_rebuild", async (request, client) =>
             {
                 var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
                     ? si.GetString() ?? "" : "";
@@ -1099,7 +1325,7 @@ namespace rag库
 
                 if (string.IsNullOrWhiteSpace(shardId))
                 {
-                    Console.WriteLine($"[Action] db_rebuild: 重建全部分片索引 (kb={kbId})");
+                    RagLog.WriteLine($"[Action] db_rebuild: 重建全部分片索引 (kb={kbId})");
                     shardMgr.RebuildAllShards();
 
                     return new WsResponse
@@ -1109,7 +1335,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] db_rebuild: 重建分片索引 (kb={kbId}, shard={shardId})");
+                RagLog.WriteLine($"[Action] db_rebuild: 重建分片索引 (kb={kbId}, shard={shardId})");
                 var index = shardMgr.RebuildShardIndex(shardId);
 
                 return new WsResponse
@@ -1127,7 +1353,7 @@ namespace rag库
             });
 
             // db_read: 流式读取单条数据（按 UUID）
-            WsServer.Instance.Router.Register("db_read", async (request, client) =>
+            RagActionHost.Instance.Router.Register("db_read", async (request, client) =>
             {
                 var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
                     ? si.GetString() ?? "" : "";
@@ -1145,7 +1371,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] db_read: 流式读取 (kb={kbId}, 分片={shardId}, 条目={entryId})");
+                RagLog.WriteLine($"[Action] db_read: 流式读取 (kb={kbId}, 分片={shardId}, 条目={entryId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                 if (shardMgr == null)
@@ -1182,9 +1408,9 @@ namespace rag库
             });
 
             // vector_benchmark: 向量计算性能基准测试
-            WsServer.Instance.Router.Register("vector_benchmark", async (request, client) =>
+            RagActionHost.Instance.Router.Register("vector_benchmark", async (request, client) =>
             {
-                Console.WriteLine("[Action] vector_benchmark: 向量性能测试");
+                RagLog.WriteLine("[Action] vector_benchmark: 向量性能测试");
                 await client.SendProgressAsync("vector_benchmark", "正在进行向量计算基准测试...");
 
                 int dim = request.Data?.TryGetProperty("dimension", out var d) == true ? d.GetInt32() : 768;
@@ -1245,7 +1471,7 @@ namespace rag库
         private static void RegisterUnstructuredActions()
         {
             // file_parse: 仅解析文件，不入库（预览用途）
-            WsServer.Instance.Router.Register("file_parse", async (request, client) =>
+            RagActionHost.Instance.Router.Register("file_parse", async (request, client) =>
             {
                 var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
                     ? fp.GetString() ?? "" : "";
@@ -1293,7 +1519,7 @@ namespace rag库
             });
 
             // file_audit: 解析并审核文件，返回审核报告（不入库）
-            WsServer.Instance.Router.Register("file_audit", async (request, client) =>
+            RagActionHost.Instance.Router.Register("file_audit", async (request, client) =>
             {
                 var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
                     ? fp.GetString() ?? "" : "";
@@ -1315,7 +1541,7 @@ namespace rag库
                     var auditResult = UnstructuredService.Instance.AuditSections(sections, client);
                     var report = auditResult.GenerateReport();
 
-                    Console.WriteLine(report);
+                    RagLog.WriteLine(report);
                     await client.SendProgressAsync("file_audit", "审核完成");
 
                     return new WsResponse
@@ -1370,7 +1596,7 @@ namespace rag库
             });
 
             // file_ingest: 解析文件 → 审核 → 入库（完整流程）
-            WsServer.Instance.Router.Register("file_ingest", async (request, client) =>
+            RagActionHost.Instance.Router.Register("file_ingest", async (request, client) =>
             {
                 var filePath = request.Data?.TryGetProperty("file_path", out var fp) == true
                     ? fp.GetString() ?? "" : "";
@@ -1384,7 +1610,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] file_ingest: 文件入库 ({filePath})");
+                RagLog.WriteLine($"[Action] file_ingest: 文件入库 ({filePath})");
                 await client.SendProgressAsync("file_ingest", $"开始处理文件: {Path.GetFileName(filePath)}");
 
                 try
@@ -1435,7 +1661,7 @@ namespace rag库
             });
 
             // file_ingest_batch: 批量文件入库
-            WsServer.Instance.Router.Register("file_ingest_batch", async (request, client) =>
+            RagActionHost.Instance.Router.Register("file_ingest_batch", async (request, client) =>
             {
                 var pathsElement = request.Data?.TryGetProperty("file_paths", out var pe) == true
                     ? pe : (System.Text.Json.JsonElement?)null;
@@ -1465,7 +1691,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] file_ingest_batch: 批量文件入库 ({filePaths.Count} 个文件)");
+                RagLog.WriteLine($"[Action] file_ingest_batch: 批量文件入库 ({filePaths.Count} 个文件)");
                 await client.SendProgressAsync("file_ingest_batch", $"开始批量处理 {filePaths.Count} 个文件");
 
                 try
@@ -1520,7 +1746,7 @@ namespace rag库
         private static void RegisterRecallActions()
         {
             // recall: 完整召回流程 (文本 → 向量化 → 向量检索 → 可选重排序 → 返回结果)
-            WsServer.Instance.Router.Register("recall", async (request, client) =>
+            RagActionHost.Instance.Router.Register("recall", async (request, client) =>
             {
                 var query = request.Data?.TryGetProperty("query", out var q) == true
                     ? q.GetString() ?? "" : "";
@@ -1574,7 +1800,7 @@ namespace rag库
                     useCache = false;
                 }
 
-                Console.WriteLine($"[Action] recall: 召回检索 (kb={kbId}, query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK}, threshold={threshold}, rerank={useRerank}, cache={useCache}, deep={deepSearch}, tags={tags?.Count ?? 0})");
+                RagLog.WriteLine($"[Action] recall: 召回检索 (kb={kbId}, query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK}, threshold={threshold}, rerank={useRerank}, cache={useCache}, deep={deepSearch}, tags={tags?.Count ?? 0})");
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -1601,6 +1827,12 @@ namespace rag库
                         tags: tags
                     );
 
+                    // 缓存命中的结果只有 id/score/text：补齐分片、元数据与关联组，保证关联图片不丢失
+                    if (recallResults.Any(r => string.IsNullOrEmpty(r.ShardId)))
+                    {
+                        shardMgr.FillResultDetails(recallResults);
+                    }
+
                     if (recallResults.Count == 0)
                     {
                         sw.Stop();
@@ -1620,81 +1852,103 @@ namespace rag库
                         };
                     }
 
-                    // Step 3: 可选重排序
-                    List<object> finalResults;
+                    // Step 3: 可选重排序（未配置或调用失败时优雅降级，保留向量相似度排序）
+                    var rerankApplied = false;
+                    string rerankReason = "";
+                    var ordered = new List<SearchResult>();
+                    var rerankScores = new List<float>();
+
                     if (useRerank && recallResults.Count > 1)
                     {
                         await client.SendProgressAsync("recall", $"Step 3/3: 重排序中 ({recallResults.Count} 条候选)...");
-                        var documents = recallResults.Select(r => r.Text).ToList();
-                        
-                        // 诊断：打印送入 Rerank 的各分片文本数量和样本
-                        var rerankInputDist = recallResults.GroupBy(r => r.ShardId)
-                            .Select(g => $"{g.Key}: {g.Count()}条(空文本:{g.Count(x=>string.IsNullOrEmpty(x.Text))})");
-                        Console.WriteLine($"[Rerank] 输入分布: {string.Join(", ", rerankInputDist)}");
-                        foreach (var shardGroup in recallResults.GroupBy(r => r.ShardId))
+                        try
                         {
-                            var sample = shardGroup.FirstOrDefault(x => !string.IsNullOrEmpty(x.Text));
-                            if (sample != null)
+                            var documents = recallResults.Select(r => r.Text).ToList();
+                            var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
+                            foreach (var ranked in rerankResults)
                             {
-                                var txt = sample.Text.Length > 60 ? sample.Text.Substring(0, 60) + "..." : sample.Text;
-                                Console.WriteLine($"[Rerank] 分片 {shardGroup.Key} 样本文本: {txt.Replace("\r", "").Replace("\n", " ")}");
+                                ordered.Add(recallResults[ranked.Index]);
+                                rerankScores.Add(ranked.Score);
                             }
-                        }
-                        
-                        var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
 
-                        // 诊断：打印 Rerank 结果来源分布
-                        var rerankOutputDist = rerankResults.Take(20)
-                            .GroupBy(rr => recallResults[rr.Index].ShardId)
-                            .Select(g => $"{g.Key}: {g.Count()}条");
-                        Console.WriteLine($"[Rerank] 输出Top20来源: {string.Join(", ", rerankOutputDist)}");
-                        foreach (var rItem in rerankResults.Take(5))
+                            rerankApplied = true;
+                        }
+                        catch (RerankNotConfiguredException ex)
                         {
-                            var orig = recallResults[rItem.Index];
-                            var txt = orig.Text.Length > 50 ? orig.Text.Substring(0, 50) + "..." : orig.Text;
-                            Console.WriteLine($"[Rerank] Top结果 idx={rItem.Index} score={rItem.Score:F4} shard={orig.ShardId} text={txt.Replace("\r", "").Replace("\n", " ")}");
+                            rerankReason = ex.Message;
+                        }
+                        catch (Exception ex)
+                        {
+                            rerankReason = $"重排序接口调用失败，已按向量相似度返回：{ex.Message}";
                         }
 
-                        // 合并重排序分数
-                        finalResults = rerankResults.Select(rr =>
+                        if (!rerankApplied)
                         {
-                            var original = recallResults[rr.Index];
-                            return (object)new
-                            {
-                                id = original.Id,
-                                text = original.Text,
-                                vector_score = Math.Round(original.Score, 4),
-                                rerank_score = Math.Round(rr.Score, 4),
-                                shard_id = original.ShardId,
-                                text_length = original.Text.Length,
-                                // 元数据（支持前端删除操作）
-                                source = original.Source,
-                                category = original.Category,
-                                tags = original.Tags,
-                                chunk_index = original.ChunkIndex,
-                                total_chunks = original.TotalChunks,
-                                timestamp = original.Timestamp
-                            };
-                        }).ToList();
+                            ordered = recallResults.Take(topK).ToList();
+                        }
                     }
                     else
                     {
-                        // 不重排序，直接截取 topK
-                        finalResults = recallResults.Take(topK).Select(r => (object)new
+                        ordered = recallResults.Take(topK).ToList();
+                        if (useRerank)
                         {
-                            id = r.Id,
-                            text = r.Text,
-                            score = Math.Round(r.Score, 4),
-                            shard_id = r.ShardId,
-                            text_length = r.Text.Length,
-                            // 元数据（支持前端删除操作）
-                            source = r.Source,
-                            category = r.Category,
-                            tags = r.Tags,
-                            chunk_index = r.ChunkIndex,
-                            total_chunks = r.TotalChunks,
-                            timestamp = r.Timestamp
-                        }).ToList();
+                            rerankReason = "候选不足 2 条，无需重排序";
+                        }
+                    }
+
+                    // 关联图片：按命中条目的关联组查出同批次入库的图片（没有关联图片时返回空列表）
+                    var groupIds = ordered.Select(r => r.GroupId).Where(g => !string.IsNullOrWhiteSpace(g)).Distinct().ToList();
+                    var relatedImages = groupIds.Count > 0
+                        ? MixedService.Instance.GetRelatedImages(kbId, groupIds)
+                        : new List<RelatedItem>();
+                    var imagesByGroup = relatedImages
+                        .GroupBy(i => i.GroupId, StringComparer.Ordinal)
+                        .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+
+                    var finalResults = new List<object>();
+                    for (var i = 0; i < ordered.Count; i++)
+                    {
+                        var r = ordered[i];
+                        var item = new Dictionary<string, object?>
+                        {
+                            ["id"] = r.Id,
+                            ["text"] = r.Text,
+                            ["shard_id"] = r.ShardId,
+                            ["text_length"] = r.Text.Length,
+                            ["source"] = r.Source,
+                            ["category"] = r.Category,
+                            ["tags"] = r.Tags,
+                            ["chunk_index"] = r.ChunkIndex,
+                            ["total_chunks"] = r.TotalChunks,
+                            ["timestamp"] = r.Timestamp,
+                            ["kind"] = r.Kind,
+                            ["group_id"] = r.GroupId,
+                            ["images"] = imagesByGroup.TryGetValue(r.GroupId, out var groupImages)
+                                ? groupImages.Select(img => new
+                                {
+                                    id = img.Id,
+                                    name = img.ImageName,
+                                    mime = img.ImageMime,
+                                    width = img.ImageWidth,
+                                    height = img.ImageHeight,
+                                    bytes = img.ImageBytes,
+                                    caption = img.Text,
+                                    url = $"/api/rag/image?kb_id={Uri.EscapeDataString(kbId)}&entry_id={img.Id}"
+                                }).ToList()
+                                : new List<object>()
+                        };
+
+                        if (rerankApplied)
+                        {
+                            item["vector_score"] = Math.Round(r.Score, 4);
+                            item["rerank_score"] = Math.Round(rerankScores[i], 4);
+                        }
+                        else
+                        {
+                            item["score"] = Math.Round(r.Score, 4);
+                        }
+
+                        finalResults.Add(item);
                     }
 
                     sw.Stop();
@@ -1711,7 +1965,13 @@ namespace rag库
                             total = finalResults.Count,
                             elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
                             embedding_dim = queryVector.Length,
-                            reranked = useRerank
+                            reranked = rerankApplied,
+                            rerank = new
+                            {
+                                requested = useRerank,
+                                applied = rerankApplied,
+                                reason = rerankReason
+                            }
                         }
                     };
                 }
@@ -1727,7 +1987,7 @@ namespace rag库
             });
 
             // keyword_search: 关键词查询（提取关键词后用 FTS 检索，不走向量）
-            WsServer.Instance.Router.Register("keyword_search", async (request, client) =>
+            RagActionHost.Instance.Router.Register("keyword_search", async (request, client) =>
             {
                 var query = request.Data?.TryGetProperty("query", out var q) == true
                     ? q.GetString() ?? "" : "";
@@ -1752,7 +2012,7 @@ namespace rag库
                 bool extractOnly = request.Data?.TryGetProperty("extract_only", out var eo) == true
                     ? eo.GetBoolean() : false;
 
-                Console.WriteLine($"[Action] keyword_search: 关键词查询 (kb={kbId}, query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK})");
+                RagLog.WriteLine($"[Action] keyword_search: 关键词查询 (kb={kbId}, query='{query.Substring(0, Math.Min(50, query.Length))}...', topK={topK})");
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -1834,7 +2094,9 @@ namespace rag库
                         .Take(topK)
                         .ToList();
 
-                    List<object> finalResults;
+                    var finalResults = new List<object>();
+                    var rerankApplied = false;
+                    string rerankReason = "";
 
                     if (useRerank && rankedResults.Count > 1)
                     {
@@ -1844,25 +2106,38 @@ namespace rag库
                             .Select(kv => docTextCache[kv.Key])
                             .ToList();
 
-                        var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
-
-                        finalResults = rerankResults.Select(rr =>
+                        try
                         {
-                            var docId = rankedResults[rr.Index].Key;
-                            return (object)new
+                            var rerankResults = await RerankService.Instance.RerankAsync(query, documents, topK);
+
+                            finalResults = rerankResults.Select(rr =>
                             {
-                                id = docId,
-                                text = docTextCache[docId],
-                                fts_score = Math.Round(rankedResults[rr.Index].Value, 4),
-                                rerank_score = Math.Round(rr.Score, 4),
-                                matched_keywords = docMatchedKeywords[docId],
-                                keyword_count = docMatchedKeywords[docId].Count,
-                                shard_id = docShardCache[docId],
-                                text_length = docTextCache[docId].Length
-                            };
-                        }).ToList();
+                                var docId = rankedResults[rr.Index].Key;
+                                return (object)new
+                                {
+                                    id = docId,
+                                    text = docTextCache[docId],
+                                    fts_score = Math.Round(rankedResults[rr.Index].Value, 4),
+                                    rerank_score = Math.Round(rr.Score, 4),
+                                    matched_keywords = docMatchedKeywords[docId],
+                                    keyword_count = docMatchedKeywords[docId].Count,
+                                    shard_id = docShardCache[docId],
+                                    text_length = docTextCache[docId].Length
+                                };
+                            }).ToList();
+                            rerankApplied = true;
+                        }
+                        catch (RerankNotConfiguredException ex)
+                        {
+                            rerankReason = ex.Message;
+                        }
+                        catch (Exception ex)
+                        {
+                            rerankReason = $"重排序接口调用失败，已按关键词得分返回：{ex.Message}";
+                        }
                     }
-                    else
+
+                    if (!rerankApplied)
                     {
                         finalResults = rankedResults.Select(kv => (object)new
                         {
@@ -1890,7 +2165,13 @@ namespace rag库
                             results = finalResults,
                             total = finalResults.Count,
                             elapsed_ms = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
-                            reranked = useRerank
+                            reranked = rerankApplied,
+                            rerank = new
+                            {
+                                requested = useRerank,
+                                applied = rerankApplied,
+                                reason = rerankReason
+                            }
                         }
                     };
                 }
@@ -1906,7 +2187,7 @@ namespace rag库
             });
 
             // recall_direct: 直接向量检索（调试用，跳过 embedding 和 rerank）
-            WsServer.Instance.Router.Register("recall_direct", async (request, client) =>
+            RagActionHost.Instance.Router.Register("recall_direct", async (request, client) =>
             {
                 var shardId = request.Data?.TryGetProperty("shard_id", out var si) == true
                     ? si.GetString() ?? "" : "";
@@ -1977,12 +2258,12 @@ namespace rag库
             });
 
             // recall_stats: 召回模块统计信息
-            WsServer.Instance.Router.Register("recall_stats", async (request, client) =>
+            RagActionHost.Instance.Router.Register("recall_stats", async (request, client) =>
             {
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
 
-                Console.WriteLine($"[Action] recall_stats: 获取召回统计 (kb={kbId})");
+                RagLog.WriteLine($"[Action] recall_stats: 获取召回统计 (kb={kbId})");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                 if (shardMgr == null)
@@ -2042,9 +2323,9 @@ namespace rag库
         private static void RegisterThreadPoolActions()
         {
             // thread_status: 获取线程管理器状态
-            WsServer.Instance.Router.Register("thread_status", async (request, client) =>
+            RagActionHost.Instance.Router.Register("thread_status", async (request, client) =>
             {
-                Console.WriteLine("[Action] thread_status: 获取线程管理器状态");
+                RagLog.WriteLine("[Action] thread_status: 获取线程管理器状态");
 
                 var status = ThreadPoolManager.Instance.GetStatus();
 
@@ -2074,9 +2355,9 @@ namespace rag库
             });
 
             // thread_tasks: 获取所有任务状态
-            WsServer.Instance.Router.Register("thread_tasks", async (request, client) =>
+            RagActionHost.Instance.Router.Register("thread_tasks", async (request, client) =>
             {
-                Console.WriteLine("[Action] thread_tasks: 获取任务列表");
+                RagLog.WriteLine("[Action] thread_tasks: 获取任务列表");
 
                 var tasks = ThreadPoolManager.Instance.GetTaskStatuses();
 
@@ -2093,7 +2374,7 @@ namespace rag库
             });
 
             // thread_cancel: 取消指定任务
-            WsServer.Instance.Router.Register("thread_cancel", async (request, client) =>
+            RagActionHost.Instance.Router.Register("thread_cancel", async (request, client) =>
             {
                 var taskId = request.Data?.TryGetProperty("task_id", out var ti) == true
                     ? ti.GetString() ?? "" : "";
@@ -2107,7 +2388,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] thread_cancel: 取消任务 (id={taskId})");
+                RagLog.WriteLine($"[Action] thread_cancel: 取消任务 (id={taskId})");
 
                 bool ok = ThreadPoolManager.Instance.CancelTask(taskId);
 
@@ -2119,7 +2400,7 @@ namespace rag库
             });
 
             // thread_adjust: 动态调整写并发数
-            WsServer.Instance.Router.Register("thread_adjust", async (request, client) =>
+            RagActionHost.Instance.Router.Register("thread_adjust", async (request, client) =>
             {
                 var newMax = request.Data?.TryGetProperty("max_write_concurrency", out var mc) == true
                     ? mc.GetInt32() : 0;
@@ -2133,7 +2414,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] thread_adjust: 调整写并发数为 {newMax}");
+                RagLog.WriteLine($"[Action] thread_adjust: 调整写并发数为 {newMax}");
 
                 ThreadPoolManager.Instance.AdjustWriteConcurrency(newMax);
 
@@ -2155,9 +2436,9 @@ namespace rag库
         private static void RegisterBackupActions()
         {
             // alist_login: 用用户名/密码自动登录 Alist 获取 Token
-            WsServer.Instance.Router.Register("alist_login", async (request, client) =>
+            RagActionHost.Instance.Router.Register("alist_login", async (request, client) =>
             {
-                Console.WriteLine("[Action] alist_login: 尝试用用户名/密码登录 Alist");
+                RagLog.WriteLine("[Action] alist_login: 尝试用用户名/密码登录 Alist");
                 var (ok, token, msg) = await AlistBackupManager.Instance.LoginAndGetTokenAsync();
                 if (ok)
                 {
@@ -2180,12 +2461,12 @@ namespace rag库
             });
 
             // backup_now: 立即执行备份
-            WsServer.Instance.Router.Register("backup_now", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_now", async (request, client) =>
             {
                 var forceFull = request.Data?.TryGetProperty("force_full", out var ff) == true
                     ? ff.GetBoolean() : false;
 
-                Console.WriteLine($"[Action] backup_now: 执行备份 (forceFull={forceFull})");
+                RagLog.WriteLine($"[Action] backup_now: 执行备份 (forceFull={forceFull})");
                 await client.SendProgressAsync("backup_now", "正在执行备份...");
 
                 var result = await AlistBackupManager.Instance.BackupAsync(forceFull);
@@ -2207,9 +2488,9 @@ namespace rag库
             });
 
             // backup_list: 列出所有备份
-            WsServer.Instance.Router.Register("backup_list", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_list", async (request, client) =>
             {
-                Console.WriteLine("[Action] backup_list: 列出备份");
+                RagLog.WriteLine("[Action] backup_list: 列出备份");
                 await client.SendProgressAsync("backup_list", "正在获取备份列表...");
 
                 var backups = await AlistBackupManager.Instance.ListBackupsAsync();
@@ -2234,7 +2515,7 @@ namespace rag库
             });
 
             // backup_restore: 恢复到指定备份
-            WsServer.Instance.Router.Register("backup_restore", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_restore", async (request, client) =>
             {
                 var remotePath = request.Data?.TryGetProperty("remote_path", out var rp) == true
                     ? rp.GetString() ?? "" : "";
@@ -2248,7 +2529,7 @@ namespace rag库
                     };
                 }
 
-                Console.WriteLine($"[Action] backup_restore: 恢复备份 ({remotePath})");
+                RagLog.WriteLine($"[Action] backup_restore: 恢复备份 ({remotePath})");
                 await client.SendProgressAsync("backup_restore", "正在恢复备份，这可能需要几分钟...");
 
                 var result = await AlistBackupManager.Instance.RestoreAsync(remotePath);
@@ -2266,12 +2547,12 @@ namespace rag库
             });
 
             // backup_cleanup: 清理旧备份
-            WsServer.Instance.Router.Register("backup_cleanup", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_cleanup", async (request, client) =>
             {
                 var keepCount = request.Data?.TryGetProperty("keep_count", out var kc) == true
                     ? kc.GetInt32() : 10;
 
-                Console.WriteLine($"[Action] backup_cleanup: 清理旧备份 (保留 {keepCount} 个)");
+                RagLog.WriteLine($"[Action] backup_cleanup: 清理旧备份 (保留 {keepCount} 个)");
                 await client.SendProgressAsync("backup_cleanup", "正在清理旧备份...");
 
                 var deletedCount = await AlistBackupManager.Instance.CleanupOldBackupsAsync(keepCount);
@@ -2289,12 +2570,12 @@ namespace rag库
             });
 
             // backup_status: 获取备份状态
-            WsServer.Instance.Router.Register("backup_status", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_status", async (request, client) =>
             {
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
 
-                Console.WriteLine($"[Action] backup_status: 获取备份状态 (kb={kbId})");
+                RagLog.WriteLine($"[Action] backup_status: 获取备份状态 (kb={kbId})");
 
                 var config = ConfigManager.Instance.Config.Service;
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
@@ -2339,14 +2620,14 @@ namespace rag库
             // ====== 多知识库备份/回滚接口 ======
 
             // backup_kb: 按知识库备份
-            WsServer.Instance.Router.Register("backup_kb", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_kb", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "default" : "default";
                 var forceFull = request.Data?.TryGetProperty("force_full", out var ff) == true
                     && ff.GetBoolean();
 
-                Console.WriteLine($"[Action] backup_kb: 备份知识库 {kbId} (forceFull={forceFull})");
+                RagLog.WriteLine($"[Action] backup_kb: 备份知识库 {kbId} (forceFull={forceFull})");
                 await client.SendProgressAsync("backup_kb", $"正在备份知识库 {kbId}...");
 
                 var result = await AlistBackupManager.Instance.BackupKbAsync(kbId, forceFull);
@@ -2369,7 +2650,7 @@ namespace rag库
             });
 
             // restore_kb: 按知识库回滚
-            WsServer.Instance.Router.Register("restore_kb", async (request, client) =>
+            RagActionHost.Instance.Router.Register("restore_kb", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "" : "";
@@ -2385,7 +2666,7 @@ namespace rag库
                     return new WsResponse { Type = "error", Message = "缺少 remote_path 参数" };
                 }
 
-                Console.WriteLine($"[Action] restore_kb: 恢复知识库 {kbId} ({remotePath})");
+                RagLog.WriteLine($"[Action] restore_kb: 恢复知识库 {kbId} ({remotePath})");
                 await client.SendProgressAsync("restore_kb", $"正在恢复知识库 {kbId}，这可能需要几分钟...");
 
                 var result = await AlistBackupManager.Instance.RestoreKbAsync(kbId, remotePath);
@@ -2404,12 +2685,12 @@ namespace rag库
             });
 
             // list_kb_backups: 列出指定知识库的备份
-            WsServer.Instance.Router.Register("list_kb_backups", async (request, client) =>
+            RagActionHost.Instance.Router.Register("list_kb_backups", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "default" : "default";
 
-                Console.WriteLine($"[Action] list_kb_backups: 列出知识库 {kbId} 的备份");
+                RagLog.WriteLine($"[Action] list_kb_backups: 列出知识库 {kbId} 的备份");
                 await client.SendProgressAsync("list_kb_backups", "正在获取备份列表...");
 
                 var backups = await AlistBackupManager.Instance.ListKbBackupsAsync(kbId);
@@ -2435,12 +2716,12 @@ namespace rag库
             });
 
             // backup_all: 全库批量备份
-            WsServer.Instance.Router.Register("backup_all", async (request, client) =>
+            RagActionHost.Instance.Router.Register("backup_all", async (request, client) =>
             {
                 var forceFull = request.Data?.TryGetProperty("force_full", out var ff) == true
                     && ff.GetBoolean();
 
-                Console.WriteLine($"[Action] backup_all: 全库批量备份 (forceFull={forceFull})");
+                RagLog.WriteLine($"[Action] backup_all: 全库批量备份 (forceFull={forceFull})");
                 await client.SendProgressAsync("backup_all", "正在全库批量备份，请稍候...");
 
                 var result = await AlistBackupManager.Instance.BackupAllAsync(forceFull);
@@ -2470,9 +2751,9 @@ namespace rag库
             });
 
             // create_backup_all: 创建全库统一备份包
-            WsServer.Instance.Router.Register("create_backup_all", async (request, client) =>
+            RagActionHost.Instance.Router.Register("create_backup_all", async (request, client) =>
             {
-                Console.WriteLine("[Action] create_backup_all: 创建全库统一备份包");
+                RagLog.WriteLine("[Action] create_backup_all: 创建全库统一备份包");
                 await client.SendProgressAsync("create_backup_all", "正在创建全库统一备份包，请稍候...");
 
                 var result = await AlistBackupManager.Instance.CreateFullBackupAsync();
@@ -2494,9 +2775,9 @@ namespace rag库
             });
 
             // list_all_backups: 列出全库统一备份
-            WsServer.Instance.Router.Register("list_all_backups", async (request, client) =>
+            RagActionHost.Instance.Router.Register("list_all_backups", async (request, client) =>
             {
-                Console.WriteLine("[Action] list_all_backups: 列出全库统一备份");
+                RagLog.WriteLine("[Action] list_all_backups: 列出全库统一备份");
                 await client.SendProgressAsync("list_all_backups", "正在获取全库备份列表...");
 
                 var backups = await AlistBackupManager.Instance.ListAllBackupsAsync();
@@ -2521,7 +2802,7 @@ namespace rag库
             });
 
             // restore_all: 从全库统一备份包恢复
-            WsServer.Instance.Router.Register("restore_all", async (request, client) =>
+            RagActionHost.Instance.Router.Register("restore_all", async (request, client) =>
             {
                 var remotePath = request.Data?.TryGetProperty("remote_path", out var rp) == true
                     ? rp.GetString() ?? "" : "";
@@ -2531,7 +2812,7 @@ namespace rag库
                     return new WsResponse { Type = "error", Message = "缺少 remote_path 参数" };
                 }
 
-                Console.WriteLine($"[Action] restore_all: 全库批量恢复 ({remotePath})");
+                RagLog.WriteLine($"[Action] restore_all: 全库批量恢复 ({remotePath})");
                 await client.SendProgressAsync("restore_all", "正在全库批量恢复，这可能需要几分钟...");
 
                 var result = await AlistBackupManager.Instance.RestoreAllAsync(remotePath);
@@ -2560,7 +2841,7 @@ namespace rag库
         private static void RegisterKBActions()
         {
             // list_kb_contents: 分页列出知识库所有条目（含文本）
-            WsServer.Instance.Router.Register("list_kb_contents", async (request, client) =>
+            RagActionHost.Instance.Router.Register("list_kb_contents", async (request, client) =>
             {
                 string kbId = request.Data?.TryGetProperty("kb_id", out var kb) == true
                     ? kb.GetString() ?? "default" : "default";
@@ -2575,7 +2856,7 @@ namespace rag库
                 if (pageSize < 1) pageSize = 20;
                 if (pageSize > 200) pageSize = 200;
 
-                Console.WriteLine($"[Action] list_kb_contents: kb={kbId}, page={page}, page_size={pageSize}");
+                RagLog.WriteLine($"[Action] list_kb_contents: kb={kbId}, page={page}, page_size={pageSize}");
 
                 var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                 if (shardMgr == null)
@@ -2618,6 +2899,16 @@ namespace rag库
                                 chunk_index = entry.ChunkIndex,
                                 total_chunks = entry.TotalChunks,
                                 text_length = entry.TextLength,
+                                kind = entry.Kind,
+                                group_id = entry.GroupId,
+                                image_name = entry.ImageName,
+                                image_mime = entry.ImageMime,
+                                image_width = entry.ImageWidth,
+                                image_height = entry.ImageHeight,
+                                image_bytes = entry.ImageBytes,
+                                image_url = entry.Kind == ShardManager.KindImage
+                                    ? $"/api/rag/image?kb_id={Uri.EscapeDataString(kbId)}&entry_id={entry.EntryId}"
+                                    : "",
                                 text = text ?? ""
                             });
                         }
@@ -2639,6 +2930,16 @@ namespace rag库
                             chunk_index = entry.ChunkIndex,
                             total_chunks = entry.TotalChunks,
                             text_length = entry.TextLength,
+                            kind = entry.Kind,
+                            group_id = entry.GroupId,
+                            image_name = entry.ImageName,
+                            image_mime = entry.ImageMime,
+                            image_width = entry.ImageWidth,
+                            image_height = entry.ImageHeight,
+                            image_bytes = entry.ImageBytes,
+                            image_url = entry.Kind == ShardManager.KindImage
+                                ? $"/api/rag/image?kb_id={Uri.EscapeDataString(kbId)}&entry_id={entry.EntryId}"
+                                : "",
                             text = ""
                         });
                     }
@@ -2660,7 +2961,7 @@ namespace rag库
                 };
             });
 
-            WsServer.Instance.Router.Register("kb_list", async (request, client) =>
+            RagActionHost.Instance.Router.Register("kb_list", async (request, client) =>
             {
                 var kbs = KnowledgeBaseManager.Instance.ListKnowledgeBases();
                 var enriched = kbs.Select(kb =>
@@ -2681,12 +2982,15 @@ namespace rag库
                                 entry_count = 0,
                                 shard_count = 0,
                                 fts_docs = 0,
-                                fts_terms = 0
+                                fts_terms = 0,
+                                text_count = 0,
+                                image_count = 0
                             };
                         }
 
                         var master = shardMgr.GetMasterIndex();
                         var ftsStats = shardMgr.GetFTSStats();
+                        var (textCount, imageCount) = shardMgr.CountEntriesByKind();
                         return new
                         {
                             id = kb.Id,
@@ -2698,12 +3002,14 @@ namespace rag库
                             entry_count = master.TotalEntries,
                             shard_count = master.TotalShards,
                             fts_docs = ftsStats.DocCount,
-                            fts_terms = ftsStats.TermCount
+                            fts_terms = ftsStats.TermCount,
+                            text_count = textCount,
+                            image_count = imageCount
                         };
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"[kb_list] 获取知识库 {kb.Id} 状态失败: {ex.Message}");
+                        RagLog.WriteLine($"[kb_list] 获取知识库 {kb.Id} 状态失败: {ex.Message}");
                         return new
                         {
                             id = kb.Id,
@@ -2715,7 +3021,9 @@ namespace rag库
                             entry_count = 0,
                             shard_count = 0,
                             fts_docs = 0,
-                            fts_terms = 0
+                            fts_terms = 0,
+                            text_count = 0,
+                            image_count = 0
                         };
                     }
                 }).ToList();
@@ -2728,7 +3036,7 @@ namespace rag库
                 };
             });
 
-            WsServer.Instance.Router.Register("kb_create", async (request, client) =>
+            RagActionHost.Instance.Router.Register("kb_create", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var ki) == true
                     ? ki.GetString() ?? "" : "";
@@ -2757,7 +3065,7 @@ namespace rag库
                 };
             });
 
-            WsServer.Instance.Router.Register("kb_update", async (request, client) =>
+            RagActionHost.Instance.Router.Register("kb_update", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "" : "";
@@ -2786,7 +3094,7 @@ namespace rag库
                 };
             });
 
-            WsServer.Instance.Router.Register("kb_delete", async (request, client) =>
+            RagActionHost.Instance.Router.Register("kb_delete", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "" : "";
@@ -2809,7 +3117,7 @@ namespace rag库
                 };
             });
 
-            WsServer.Instance.Router.Register("kb_status", async (request, client) =>
+            RagActionHost.Instance.Router.Register("kb_status", async (request, client) =>
             {
                 var kbId = request.Data?.TryGetProperty("kb_id", out var k) == true
                     ? k.GetString() ?? "default" : "default";
@@ -2863,13 +3171,13 @@ namespace rag库
         /// <summary>
         /// 停止自动备份调度器
         /// </summary>
-        private static void StopBackupScheduler()
+        public static void StopBackupScheduler()
         {
             if (_backupTimer != null)
             {
                 _backupTimer.Dispose();
                 _backupTimer = null;
-                Console.WriteLine("[BackupScheduler] 自动备份已停止");
+                RagLog.WriteLine("[BackupScheduler] 自动备份已停止");
             }
         }
 
@@ -2886,7 +3194,7 @@ namespace rag库
         /// 启动自动备份调度器
         /// 仅在配置了 Alist API URL 时启用
         /// </summary>
-        private static async Task StartBackupScheduler()
+        public static async Task StartBackupScheduler()
         {
             var config = ConfigManager.Instance.Config.Service;
             
@@ -2894,42 +3202,42 @@ namespace rag库
             if (string.IsNullOrWhiteSpace(config.AlistApiUrl) || 
                 config.AlistApiUrl == "http://127.0.0.1:5244/api")
             {
-                Console.WriteLine("[BackupScheduler] 未配置 Alist API 地址，自动备份已禁用");
+                RagLog.WriteLine("[BackupScheduler] 未配置 Alist API 地址，自动备份已禁用");
                 return;
             }
 
             if (string.IsNullOrWhiteSpace(config.AlistToken) &&
                 (string.IsNullOrWhiteSpace(config.AlistUsername) || string.IsNullOrWhiteSpace(config.AlistPassword)))
             {
-                Console.WriteLine("[BackupScheduler] 未配置 Alist Token 或用户名/密码，自动备份已禁用");
+                RagLog.WriteLine("[BackupScheduler] 未配置 Alist Token 或用户名/密码，自动备份已禁用");
                 return;
             }
 
             // 若仅有用户名/密码，自动登录获取 Token
             if (string.IsNullOrWhiteSpace(config.AlistToken))
             {
-                Console.WriteLine("[BackupScheduler] 检测到未配置 Token，尝试用用户名/密码登录...");
+                RagLog.WriteLine("[BackupScheduler] 检测到未配置 Token，尝试用用户名/密码登录...");
                 var (ok, _, msg) = await AlistBackupManager.Instance.LoginAndGetTokenAsync();
                 if (!ok)
                 {
-                    Console.WriteLine($"[BackupScheduler] 自动登录失败: {msg}，自动备份已禁用");
+                    RagLog.WriteLine($"[BackupScheduler] 自动登录失败: {msg}，自动备份已禁用");
                     return;
                 }
-                Console.WriteLine("[BackupScheduler] 自动登录成功，Token 已保存");
+                RagLog.WriteLine("[BackupScheduler] 自动登录成功，Token 已保存");
             }
 
             var intervalHours = config.AlistBackupIntervalHours;
             if (intervalHours < 1)
             {
-                Console.WriteLine("[BackupScheduler] 备份周期无效，自动备份已禁用");
+                RagLog.WriteLine("[BackupScheduler] 备份周期无效，自动备份已禁用");
                 return;
             }
 
             var intervalMs = intervalHours * 60 * 60 * 1000; // 转换为毫秒
             
-            Console.WriteLine($"[BackupScheduler] 自动备份已启用，周期: {intervalHours} 小时");
-            Console.WriteLine($"[BackupScheduler] 存储名: {config.AlistBackupStorageName}");
-            Console.WriteLine($"[BackupScheduler] 远程路径: {config.AlistBackupRemotePath}");
+            RagLog.WriteLine($"[BackupScheduler] 自动备份已启用，周期: {intervalHours} 小时");
+            RagLog.WriteLine($"[BackupScheduler] 存储名: {config.AlistBackupStorageName}");
+            RagLog.WriteLine($"[BackupScheduler] 远程路径: {config.AlistBackupRemotePath}");
 
             // 创建定时器，首次延迟 30 秒后执行（等待系统稳定）
             _backupTimer = new System.Threading.Timer(
@@ -2947,40 +3255,30 @@ namespace rag库
         {
             try
             {
-                Console.WriteLine($"[BackupScheduler] 开始执行定时备份 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})");
+                RagLog.WriteLine($"[BackupScheduler] 开始执行定时备份 ({DateTime.Now:yyyy-MM-dd HH:mm:ss})");
                 
                 var result = await RagSystem.Backup.AlistBackupManager.Instance.BackupAsync(forceFull: false);
                 
                 if (result.Success)
                 {
-                    Console.WriteLine($"[BackupScheduler] ✅ 定时备份成功: {result.Message}");
+                    RagLog.WriteLine($"[BackupScheduler] ✅ 定时备份成功: {result.Message}");
                     
                     // 备份成功后自动清理旧备份（保留最近 10 个）
                     var deleted = await RagSystem.Backup.AlistBackupManager.Instance.CleanupOldBackupsAsync(10);
                     if (deleted > 0)
                     {
-                        Console.WriteLine($"[BackupScheduler] 已自动清理 {deleted} 个旧备份");
+                        RagLog.WriteLine($"[BackupScheduler] 已自动清理 {deleted} 个旧备份");
                     }
                 }
                 else
                 {
-                    Console.WriteLine($"[BackupScheduler] ❌ 定时备份失败: {result.Message}");
+                    RagLog.WriteLine($"[BackupScheduler] ❌ 定时备份失败: {result.Message}");
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[BackupScheduler] 定时备份异常: {ex.Message}");
+                RagLog.WriteLine($"[BackupScheduler] 定时备份异常: {ex.Message}");
             }
-        }
-
-        /// <summary>
-        /// 计算字符串的 SHA256 哈希值（用于密码重置）
-        /// </summary>
-        private static string Sha256Hash(string input)
-        {
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            byte[] bytes = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
-            return Convert.ToHexString(bytes).ToLower();
         }
 
         /// <summary>

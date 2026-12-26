@@ -134,7 +134,7 @@ namespace RagSystem.Ingest
                         Message = $"Embedding 服务不可用: {testResult.Message}\n请确保服务已启动后重试。"
                     };
                 }
-                Console.WriteLine($"[Ingest] Embedding 服务正常: {testResult.Message}");
+                RagLog.WriteLine($"[Ingest] Embedding 服务正常: {testResult.Message}");
             }
             catch (Exception ex)
             {
@@ -236,12 +236,12 @@ namespace RagSystem.Ingest
                         {
                             // 失败：增加失败计数
                             int currentFailed = Interlocked.Increment(ref failed);
-                            Console.WriteLine($"[Ingest] Embedding 失败 ({currentFailed}/{failureThreshold}): {ex.Message}");
+                            RagLog.WriteLine($"[Ingest] Embedding 失败 ({currentFailed}/{failureThreshold}): {ex.Message}");
 
                             // 熔断：连续失败超过阈值，取消所有任务
                             if (currentFailed >= failureThreshold)
                             {
-                                Console.WriteLine($"[Ingest] ⚠️ 触发熔断：连续失败 {currentFailed} 次，停止任务");
+                                RagLog.WriteLine($"[Ingest] ⚠️ 触发熔断：连续失败 {currentFailed} 次，停止任务");
                                 cts.Cancel();
                                 await ProgressAsync(client, "ingest",
                                     $"⚠️ Embedding 服务异常，连续失败 {currentFailed} 次，已停止任务");
@@ -263,11 +263,11 @@ namespace RagSystem.Ingest
                     // 检查是否被熔断
                     if (cts.IsCancellationRequested)
                     {
-                        Console.WriteLine($"[Ingest] ❌ 任务被熔断取消，已完成 {completedChunks}/{totalChunks}");
+                        RagLog.WriteLine($"[Ingest] ❌ 任务被熔断取消，已完成 {completedChunks}/{totalChunks}");
                         throw new Exception($"Embedding 服务异常，连续失败超过 {failureThreshold} 次，任务已取消");
                     }
 
-                    Console.WriteLine($"[Ingest] Embedding 完成: {embedded.Length} 块, " +
+                    RagLog.WriteLine($"[Ingest] Embedding 完成: {embedded.Length} 块, " +
                         $"耗时 {sw.ElapsedMilliseconds}ms, 并发度 {maxConcurrency}");
 
                     await ProgressAsync(client, "ingest",
@@ -295,7 +295,7 @@ namespace RagSystem.Ingest
                         writeBuffer.Add((vector, chunk.Text, chunk.Index, chunk.TotalChunks));
                     }
 
-                    Console.WriteLine($"[Ingest] 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
+                    RagLog.WriteLine($"[Ingest] 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
                     await ProgressAsync(client, "ingest",
                         $"📋 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
 
@@ -330,7 +330,7 @@ namespace RagSystem.Ingest
                     {
                         // ── 大数据量：按阈值分批写入，防止 OOM ──
                         int totalBatches = (bufferList.Count + memThreshold - 1) / memThreshold;
-                        Console.WriteLine($"[Ingest] 数据量 {bufferList.Count} 超过阈值 {memThreshold}，分 {totalBatches} 批写入");
+                        RagLog.WriteLine($"[Ingest] 数据量 {bufferList.Count} 超过阈值 {memThreshold}，分 {totalBatches} 批写入");
 
                         for (int b = 0; b < totalBatches; b++)
                         {
@@ -427,7 +427,7 @@ namespace RagSystem.Ingest
                         Message = $"Embedding 服务不可用: {testResult.Message}\n请确保服务已启动后重试。"
                     };
                 }
-                Console.WriteLine($"[IngestBatch] Embedding 服务正常: {testResult.Message}");
+                RagLog.WriteLine($"[IngestBatch] Embedding 服务正常: {testResult.Message}");
             }
             catch (Exception ex)
             {
@@ -501,11 +501,11 @@ namespace RagSystem.Ingest
                         catch (Exception ex)
                         {
                             int currentFailed = Interlocked.Increment(ref failed);
-                            Console.WriteLine($"[IngestBatch] Embedding 失败 ({currentFailed}/{failureThreshold}): {ex.Message}");
+                            RagLog.WriteLine($"[IngestBatch] Embedding 失败 ({currentFailed}/{failureThreshold}): {ex.Message}");
 
                             if (currentFailed >= failureThreshold)
                             {
-                                Console.WriteLine($"[IngestBatch] ⚠️ 触发熔断：连续失败 {currentFailed} 次，停止任务");
+                                RagLog.WriteLine($"[IngestBatch] ⚠️ 触发熔断：连续失败 {currentFailed} 次，停止任务");
                                 cts.Cancel();
                                 await ProgressAsync(client, "ingest_batch",
                                     $"⚠️ Embedding 服务异常，连续失败 {currentFailed} 次，已停止任务");
@@ -529,7 +529,7 @@ namespace RagSystem.Ingest
                         throw new Exception($"Embedding 服务异常，连续失败超过 {failureThreshold} 次，任务已取消");
                     }
 
-                    Console.WriteLine($"[IngestBatch] Embedding 完成: {embedded.Length} 条, " +
+                    RagLog.WriteLine($"[IngestBatch] Embedding 完成: {embedded.Length} 条, " +
                         $"耗时 {sw.ElapsedMilliseconds}ms, 并发度 {maxConcurrency}");
 
                     await ProgressAsync(client, "ingest_batch",
@@ -559,7 +559,7 @@ namespace RagSystem.Ingest
                         writeBuffer.Add((vector, text));
                     }
 
-                    Console.WriteLine($"[IngestBatch] 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
+                    RagLog.WriteLine($"[IngestBatch] 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
                     await ProgressAsync(client, "ingest_batch",
                         $"📋 去重完成: {writeBuffer.Count} 条待写入, {skipped} 条重复跳过");
 
@@ -592,7 +592,7 @@ namespace RagSystem.Ingest
                     {
                         // 大数据量：按阈值分批写入
                         int totalBatches = (bufferList.Count + memThreshold - 1) / memThreshold;
-                        Console.WriteLine($"[IngestBatch] 数据量 {bufferList.Count} 超过阈值 {memThreshold}，分 {totalBatches} 批写入");
+                        RagLog.WriteLine($"[IngestBatch] 数据量 {bufferList.Count} 超过阈值 {memThreshold}，分 {totalBatches} 批写入");
 
                         for (int b = 0; b < totalBatches; b++)
                         {
@@ -935,7 +935,7 @@ namespace RagSystem.Ingest
 
         private async Task ProgressAsync(WsClientContext? client, string action, string message)
         {
-            Console.WriteLine($"[{action}] {message}");
+            RagLog.WriteLine($"[{action}] {message}");
             if (client != null)
                 await client.SendProgressAsync(action, message);
         }

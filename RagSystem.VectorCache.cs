@@ -52,7 +52,7 @@ namespace RagSystem.Shard
             _idleTimeoutMinutes = ConfigManager.GetEnvInt("RAG_VECTOR_CACHE_IDLE_TIMEOUT_MINUTES", 5);
             _checkIntervalSeconds = ConfigManager.GetEnvInt("RAG_VECTOR_CACHE_CHECK_INTERVAL_SECONDS", 60);
             _configLoaded = true;
-            Console.WriteLine($"[VectorCache] 配置: enabled={_enabled}, maxMemory={maxMB}MB, idleTimeout={_idleTimeoutMinutes}min");
+            RagLog.WriteLine($"[VectorCache] 配置: enabled={_enabled}, maxMemory={maxMB}MB, idleTimeout={_idleTimeoutMinutes}min");
         }
 
         /// <summary>
@@ -64,7 +64,7 @@ namespace RagSystem.Shard
 
             if (!_enabled)
             {
-                Console.WriteLine("[VectorCache] 缓存已禁用，跳过空闲监控");
+                RagLog.WriteLine("[VectorCache] 缓存已禁用，跳过空闲监控");
                 return;
             }
 
@@ -80,7 +80,7 @@ namespace RagSystem.Shard
                     TimeSpan.FromSeconds(_checkIntervalSeconds)
                 );
 
-                Console.WriteLine($"[VectorCache] 空闲监控已启动: 每{_checkIntervalSeconds}s检查, >{_idleTimeoutMinutes}min无访问则释放");
+                RagLog.WriteLine($"[VectorCache] 空闲监控已启动: 每{_checkIntervalSeconds}s检查, >{_idleTimeoutMinutes}min无访问则释放");
             }
         }
 
@@ -118,7 +118,7 @@ namespace RagSystem.Shard
 
             if (evictedCount > 0)
             {
-                Console.WriteLine($"[VectorCache] 空闲淘汰: {evictedCount}个分片, 剩余内存 {Interlocked.Read(ref _totalMemoryBytes) / 1024 / 1024}MB");
+                RagLog.WriteLine($"[VectorCache] 空闲淘汰: {evictedCount}个分片, 剩余内存 {Interlocked.Read(ref _totalMemoryBytes) / 1024 / 1024}MB");
             }
         }
 
@@ -157,12 +157,12 @@ namespace RagSystem.Shard
             // 检查文件是否存在
             if (!File.Exists(dataBinPath))
             {
-                Console.WriteLine($"[VectorCache] 分片 {shardId} 的 data.bin 不存在: {dataBinPath}");
+                RagLog.WriteLine($"[VectorCache] 分片 {shardId} 的 data.bin 不存在: {dataBinPath}");
                 return new List<SearchCandidate>();
             }
             if (!File.Exists(offsetIndexPath))
             {
-                Console.WriteLine($"[VectorCache] 分片 {shardId} 的 offset.index 不存在: {offsetIndexPath}");
+                RagLog.WriteLine($"[VectorCache] 分片 {shardId} 的 offset.index 不存在: {offsetIndexPath}");
                 return new List<SearchCandidate>();
             }
 
@@ -175,7 +175,7 @@ namespace RagSystem.Shard
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[VectorCache] 分片 {shardId} 的 offset.index 读取失败: {ex.Message}");
+                RagLog.WriteLine($"[VectorCache] 分片 {shardId} 的 offset.index 读取失败: {ex.Message}");
                 return new List<SearchCandidate>();
             }
 
@@ -193,17 +193,17 @@ namespace RagSystem.Shard
             if (validCount == 0)
                 return new List<SearchCandidate>();
 
-            // 先读一条获取维度
+            // 先读一条获取维度（统一走带标头识别的读取，图片向量带 8 字节标头）
             int dim = 0;
             using (var probeFs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 foreach (var (_, entry) in offsetIndex.Entries)
                 {
                     if (entry.IsDeleted) continue;
-                    probeFs.Seek(entry.DataOffset, SeekOrigin.Begin);
-                    byte[] dimBuf = new byte[4];
-                    probeFs.Read(dimBuf, 0, 4);
-                    dim = BitConverter.ToInt32(dimBuf, 0);
+                    if (ShardManager.TryReadVectorRecord(probeFs, entry.DataOffset, out var probeVector, out _))
+                    {
+                        dim = probeVector.Length;
+                    }
                     break;
                 }
             }
@@ -234,7 +234,7 @@ namespace RagSystem.Shard
                 if (_totalMemoryBytes + estimatedMemory > _maxMemoryBytes)
                 {
                     // 内存不足，降级为磁盘IO模式
-                    Console.WriteLine($"[VectorCache] 内存不足 ({_totalMemoryBytes / 1024 / 1024}MB + {estimatedMemory / 1024 / 1024}MB > {_maxMemoryBytes / 1024 / 1024}MB)，分片 {shardId} 降级为磁盘IO");
+                    RagLog.WriteLine($"[VectorCache] 内存不足 ({_totalMemoryBytes / 1024 / 1024}MB + {estimatedMemory / 1024 / 1024}MB > {_maxMemoryBytes / 1024 / 1024}MB)，分片 {shardId} 降级为磁盘IO");
                     return LoadFromDisk(shardId, ragRoot);
                 }
 
@@ -255,7 +255,7 @@ namespace RagSystem.Shard
 
                 Interlocked.Add(ref _totalMemoryBytes, estimatedMemory);
 
-                Console.WriteLine($"[VectorCache] 缓存分片 {shardId}: {candidates.Count} 条 × {dim}维, " +
+                RagLog.WriteLine($"[VectorCache] 缓存分片 {shardId}: {candidates.Count} 条 × {dim}维, " +
                     $"耗时 {sw.ElapsedMilliseconds}ms, " +
                     $"占用 ~{estimatedMemory / 1024 / 1024}MB, " +
                     $"总缓存 {_totalMemoryBytes / 1024 / 1024}MB / {_maxMemoryBytes / 1024 / 1024}MB" +
@@ -267,8 +267,13 @@ namespace RagSystem.Shard
 
         /// <summary>
         /// 一次性顺序加载整个分片的向量数据（高性能）
-        /// 使用 Buffer.BlockCopy 批量转换，避免逐条 ReadSingle
+        /// 功能描述：按 offset.index 逐条读取；统一走带标头识别的读取，图片向量带 8 字节标头，
+        /// 并把向量类型（text/image）与关联组记录到候选条目上，供检索时按类型过滤。
         /// </summary>
+        /// <param name="dataBinPath">向量库文件路径。</param>
+        /// <param name="offsetIndex">分片偏移索引。</param>
+        /// <param name="expectedDim">预估维度（仅用于日志与内存估算，读取时以记录自身维度为准）。</param>
+        /// <returns>候选条目列表。</returns>
         private static List<SearchCandidate> LoadAllVectorsSequential(
             string dataBinPath, OffsetIndex offsetIndex, int expectedDim)
         {
@@ -276,46 +281,21 @@ namespace RagSystem.Shard
 
             using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-            // 预分配字节缓冲区（一次读取一条向量的原始字节）
-            int headerSize = 4; // int32 dim
-            int vectorByteSize = expectedDim * 4;
-            byte[] headerBuf = new byte[headerSize];
-            byte[] vecBuf = new byte[vectorByteSize];
-
             foreach (var (id, entry) in offsetIndex.Entries)
             {
                 if (entry.IsDeleted) continue;
 
-                fs.Seek(entry.DataOffset, SeekOrigin.Begin);
-
-                // 读取维度头
-                int read = fs.Read(headerBuf, 0, headerSize);
-                if (read < headerSize) continue;
-                int dim = BitConverter.ToInt32(headerBuf, 0);
-
-                // 读取向量数据（批量字节拷贝，比逐条 ReadSingle 快 3-5 倍）
-                int actualVecBytes = dim * 4;
-                if (actualVecBytes > vecBuf.Length)
-                    vecBuf = new byte[actualVecBytes]; // 扩容（罕见情况）
-
-                int totalRead = 0;
-                while (totalRead < actualVecBytes)
+                if (!ShardManager.TryReadVectorRecord(fs, entry.DataOffset, out var vector, out var kind))
                 {
-                    int n = fs.Read(vecBuf, totalRead, actualVecBytes - totalRead);
-                    if (n == 0) break;
-                    totalRead += n;
+                    continue;
                 }
-
-                if (totalRead < actualVecBytes) continue;
-
-                // BlockCopy 批量转换字节到 float 数组
-                float[] vector = new float[dim];
-                Buffer.BlockCopy(vecBuf, 0, vector, 0, actualVecBytes);
 
                 candidates.Add(new SearchCandidate
                 {
                     Id = id,
-                    Vector = vector
+                    Vector = vector,
+                    Kind = kind,
+                    GroupId = entry.Metadata?.GroupId ?? ""
                 });
             }
 
@@ -324,7 +304,11 @@ namespace RagSystem.Shard
 
         /// <summary>
         /// 降级模式：从磁盘逐条流式加载（内存不足时使用，用完即弃）
+        /// 功能描述：与顺序加载相同，按标头识别向量类型。
         /// </summary>
+        /// <param name="shardId">分片 ID。</param>
+        /// <param name="ragRoot">知识库根目录。</param>
+        /// <returns>候选条目列表。</returns>
         public static List<SearchCandidate> LoadFromDisk(string shardId, string ragRoot)
         {
             string shardPath = Path.Combine(ragRoot, shardId);
@@ -345,20 +329,21 @@ namespace RagSystem.Shard
             if (offsetIndex?.Entries == null) return candidates;
 
             using var fs = new FileStream(dataBinPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var br = new BinaryReader(fs, Encoding.UTF8, false);
 
             foreach (var (id, entry) in offsetIndex.Entries)
             {
                 if (entry.IsDeleted) continue;
-                fs.Seek(entry.DataOffset, SeekOrigin.Begin);
-                int d = br.ReadInt32();
-                float[] vector = new float[d];
-                for (int i = 0; i < d; i++)
-                    vector[i] = br.ReadSingle();
-                candidates.Add(new SearchCandidate { Id = id, Vector = vector });
+                if (!ShardManager.TryReadVectorRecord(fs, entry.DataOffset, out var vector, out var kind)) continue;
+                candidates.Add(new SearchCandidate
+                {
+                    Id = id,
+                    Vector = vector,
+                    Kind = kind,
+                    GroupId = entry.Metadata?.GroupId ?? ""
+                });
             }
 
-            Console.WriteLine($"[VectorCache] 磁盘IO加载分片 {shardId}: {candidates.Count} 条（降级模式）");
+            RagLog.WriteLine($"[VectorCache] 磁盘IO加载分片 {shardId}: {candidates.Count} 条（降级模式）");
             return candidates;
         }
 
@@ -371,7 +356,7 @@ namespace RagSystem.Shard
             if (_cache.TryRemove(shardId, out var removed))
             {
                 Interlocked.Add(ref _totalMemoryBytes, -removed.MemoryBytes);
-                Console.WriteLine($"[VectorCache] 失效分片 {shardId}: 释放 ~{removed.MemoryBytes / 1024 / 1024}MB, " +
+                RagLog.WriteLine($"[VectorCache] 失效分片 {shardId}: 释放 ~{removed.MemoryBytes / 1024 / 1024}MB, " +
                     $"累计命中 {removed.HitCount} 次, 总缓存 {_totalMemoryBytes / 1024 / 1024}MB");
             }
         }
@@ -396,7 +381,7 @@ namespace RagSystem.Shard
             if (oldestKey != null && _cache.TryRemove(oldestKey, out var removed))
             {
                 Interlocked.Add(ref _totalMemoryBytes, -removed.MemoryBytes);
-                Console.WriteLine($"[VectorCache] LRU淘汰分片 {oldestKey}: 释放 ~{removed.MemoryBytes / 1024 / 1024}MB, " +
+                RagLog.WriteLine($"[VectorCache] LRU淘汰分片 {oldestKey}: 释放 ~{removed.MemoryBytes / 1024 / 1024}MB, " +
                     $"累计命中 {removed.HitCount} 次");
             }
         }
@@ -412,7 +397,7 @@ namespace RagSystem.Shard
                 long mem = Interlocked.Read(ref _totalMemoryBytes);
                 _cache.Clear();
                 Interlocked.Exchange(ref _totalMemoryBytes, 0);
-                Console.WriteLine($"[VectorCache] 已清空所有缓存: {count} 个分片, ~{mem / 1024 / 1024}MB");
+                RagLog.WriteLine($"[VectorCache] 已清空所有缓存: {count} 个分片, ~{mem / 1024 / 1024}MB");
             }
         }
 

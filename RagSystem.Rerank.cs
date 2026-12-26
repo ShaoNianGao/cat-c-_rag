@@ -12,6 +12,22 @@ using RagSystem.Config;
 namespace RagSystem.Rerank
 {
     /// <summary>
+    /// 重排序接口未配置异常。
+    /// 功能描述：当 provider / 地址 / 密钥 / 模型名缺失时抛出，调用方据此优雅降级（保留向量相似度排序）并给出明确提示。
+    /// </summary>
+    public class RerankNotConfiguredException : Exception
+    {
+        /// <summary>
+        /// 构造未配置异常。
+        /// 功能描述：携带面向用户的未配置原因。
+        /// </summary>
+        /// <param name="message">未配置原因。</param>
+        public RerankNotConfiguredException(string message) : base(message)
+        {
+        }
+    }
+
+    /// <summary>
     /// 重排序模块 - 支持 Ollama 和阿里云百炼 (DashScope)
     /// 负责对召回结果进行精排，提升相关性
     /// </summary>
@@ -31,16 +47,69 @@ namespace RagSystem.Rerank
         }
 
         /// <summary>
+        /// 判断重排序接口是否已配置。
+        /// 功能描述：provider、API 地址、模型名都必须非空；bailian/openai/siliconflow/cohere 还要求 API Key。
+        /// 未配置时给出明确原因，调用方应降级而不是发起必然失败的请求。
+        /// </summary>
+        /// <param name="reason">未配置时的原因描述；已配置时为空串。</param>
+        /// <returns>已配置返回 true。</returns>
+        public static bool IsConfigured(out string reason)
+        {
+            var provider = ConfigManager.GetEnv("RAG_RERANK_PROVIDER", "").Trim().ToLowerInvariant();
+            var apiUrl = ConfigManager.GetEnv("RAG_RERANK_API_URL", "").Trim();
+            var apiKey = ConfigManager.GetEnv("RAG_RERANK_API_KEY", "").Trim();
+            var modelName = ConfigManager.GetEnv("RAG_RERANK_MODEL_NAME", "").Trim();
+
+            if (string.IsNullOrEmpty(provider) || string.IsNullOrEmpty(apiUrl))
+            {
+                reason = "未配置重排序接口（缺少 rerank_provider 或 rerank_api_url），本次按向量相似度返回";
+                return false;
+            }
+
+            if (provider is not ("ollama" or "bailian" or "openai" or "siliconflow" or "cohere"))
+            {
+                reason = $"不支持的重排序 provider：{provider}（支持 ollama / bailian / openai / siliconflow / cohere）";
+                return false;
+            }
+
+            if (provider != "ollama" && string.IsNullOrEmpty(apiKey))
+            {
+                reason = $"重排序接口 {provider} 需要 API Key，但未配置 rerank_api_key，本次按向量相似度返回";
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(modelName))
+            {
+                reason = "未配置重排序模型名 rerank_model_name，本次按向量相似度返回";
+                return false;
+            }
+
+            reason = "";
+            return true;
+        }
+
+        /// <summary>
         /// 测试重排序接口连接
         /// </summary>
         public async Task<RerankTestResult> TestConnectionAsync()
         {
             var provider = ConfigManager.GetEnv("RAG_RERANK_PROVIDER", "ollama");
             var apiUrl = ConfigManager.GetEnv("RAG_RERANK_API_URL");
-            var apiKey = ConfigManager.GetEnv("RAG_RERANK_API_KEY");
             var modelName = ConfigManager.GetEnv("RAG_RERANK_MODEL_NAME", "ms-marco-MiniLM-L-6-v2");
 
-            Console.WriteLine($"[Rerank] 测试连接: provider={provider}, url={apiUrl}");
+            RagLog.WriteLine($"[Rerank] 测试连接: provider={provider}, url={apiUrl}");
+
+            if (!IsConfigured(out var notConfiguredReason))
+            {
+                return new RerankTestResult
+                {
+                    Success = false,
+                    Provider = provider,
+                    ApiUrl = apiUrl,
+                    ModelName = modelName,
+                    Message = notConfiguredReason
+                };
+            }
 
             try
             {
@@ -85,8 +154,14 @@ namespace RagSystem.Rerank
         /// <param name="documents">待排序文档列表</param>
         /// <param name="topK">返回前 K 个结果</param>
         /// <returns>排序后的结果列表（按相关性从高到低）</returns>
+        /// <exception cref="RerankNotConfiguredException">重排序接口未配置时抛出。</exception>
         public async Task<List<RerankResult>> RerankAsync(string query, List<string> documents, int topK = 5)
         {
+            if (!IsConfigured(out var reason))
+            {
+                throw new RerankNotConfiguredException(reason);
+            }
+
             var provider = ConfigManager.GetEnv("RAG_RERANK_PROVIDER", "ollama");
 
             return provider.ToLower() switch
@@ -100,55 +175,45 @@ namespace RagSystem.Rerank
 
         /// <summary>
         /// Ollama 重排序接口
-        /// 注意：Ollama 原生不支持 rerank，这里使用模拟实现
-        /// 实际使用时建议配合专用的 rerank 模型或服务
+        /// 注意：Ollama 原生不支持 rerank，这里调用自定义的 rerank 端点（请求体 {query, documents, top_k}，
+        /// 返回 {results:[{index, score}]}）。接口不可用时直接抛出异常，由调用方降级并提示，不再静默改用关键词匹配。
         /// </summary>
         private async Task<List<RerankResult>> OllamaRerankAsync(string query, List<string> documents, int topK)
         {
             var apiUrl = ConfigManager.GetEnv("RAG_RERANK_API_URL");
 
-            // Ollama 没有原生 rerank API，这里尝试调用自定义的 rerank 端点
-            // 如果不可用，则使用简单的关键词匹配作为降级方案
-            try
+            var requestBody = new
             {
-                var requestBody = new
-                {
-                    query = query,
-                    documents = documents,
-                    top_k = topK
-                };
+                query = query,
+                documents = documents,
+                top_k = topK
+            };
 
-                var json = JsonSerializer.Serialize(requestBody);
-                var content = new StringContent(json, Encoding.UTF8, "application/json");
+            var json = JsonSerializer.Serialize(requestBody);
+            var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-                var response = await _httpClient.PostAsync(apiUrl, content);
-                response.EnsureSuccessStatusCode();
+            var response = await _httpClient.PostAsync(apiUrl, content);
+            response.EnsureSuccessStatusCode();
 
-                var responseJson = await response.Content.ReadAsStringAsync();
-                var result = JsonSerializer.Deserialize<OllamaRerankResponse>(responseJson);
+            var responseJson = await response.Content.ReadAsStringAsync();
+            var result = JsonSerializer.Deserialize<OllamaRerankResponse>(responseJson);
 
-                if (result?.Results != null && result.Results.Length > 0)
-                {
-                    return result.Results
-                        .OrderByDescending(r => r.Score)
-                        .Take(topK)
-                        .Select(r => new RerankResult
-                        {
-                            Index = r.Index,
-                            Document = documents[r.Index],
-                            Score = r.Score
-                        })
-                        .ToList();
-                }
-            }
-            catch (HttpRequestException)
+            if (result?.Results == null || result.Results.Length == 0)
             {
-                // API 不可用，降级到简单匹配
-                Console.WriteLine("[Rerank] Ollama rerank API 不可用，使用降级方案（关键词匹配）");
+                throw new Exception("Ollama rerank 端点返回的排序结果为空");
             }
 
-            // 降级方案：简单的关键词匹配评分
-            return FallbackRerank(query, documents, topK);
+            return result.Results
+                .Where(r => r.Index >= 0 && r.Index < documents.Count)
+                .OrderByDescending(r => r.Score)
+                .Take(topK)
+                .Select(r => new RerankResult
+                {
+                    Index = r.Index,
+                    Document = documents[r.Index],
+                    Score = r.Score
+                })
+                .ToList();
         }
 
         /// <summary>
@@ -196,11 +261,11 @@ namespace RagSystem.Rerank
             // 调试日志：打印原始响应（截断长文本）
             if (responseJson.Length > 500)
             {
-                Console.WriteLine($"[Rerank] 响应预览: {responseJson.Substring(0, 500)}...");
+                RagLog.WriteLine($"[Rerank] 响应预览: {responseJson.Substring(0, 500)}...");
             }
             else
             {
-                Console.WriteLine($"[Rerank] 响应: {responseJson}");
+                RagLog.WriteLine($"[Rerank] 响应: {responseJson}");
             }
 
             BailianRerankResponse? result;
@@ -210,8 +275,8 @@ namespace RagSystem.Rerank
             }
             catch (JsonException ex)
             {
-                Console.WriteLine($"[Rerank] JSON 解析失败: {ex.Message}");
-                Console.WriteLine($"[Rerank] 原始响应: {responseJson}");
+                RagLog.WriteLine($"[Rerank] JSON 解析失败: {ex.Message}");
+                RagLog.WriteLine($"[Rerank] 原始响应: {responseJson}");
                 throw new Exception($"阿里云百炼响应解析失败: {ex.Message}");
             }
 
@@ -300,44 +365,6 @@ namespace RagSystem.Rerank
                 .ToList();
         }
 
-        /// <summary>
-        /// 降级方案：简单的关键词匹配评分
-        /// </summary>
-        private List<RerankResult> FallbackRerank(string query, List<string> documents, int topK)
-        {
-            var queryWords = query.ToLower().Split(new[] { ' ', '，', ',', '。', '.', '？', '！' },
-                StringSplitOptions.RemoveEmptyEntries);
-
-            var results = new List<RerankResult>();
-            for (int i = 0; i < documents.Count; i++)
-            {
-                var doc = documents[i].ToLower();
-                float score = 0;
-
-                foreach (var word in queryWords)
-                {
-                    if (doc.Contains(word))
-                    {
-                        score += 1.0f;
-                    }
-                }
-
-                // 归一化分数
-                score = queryWords.Length > 0 ? score / queryWords.Length : 0;
-
-                results.Add(new RerankResult
-                {
-                    Index = i,
-                    Document = documents[i],
-                    Score = score
-                });
-            }
-
-            return results
-                .OrderByDescending(r => r.Score)
-                .Take(topK)
-                .ToList();
-        }
     }
 
     #region 响应模型

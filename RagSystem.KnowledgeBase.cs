@@ -50,7 +50,11 @@ namespace RagSystem.KB
 
         private KnowledgeBaseManager()
         {
-            _rootDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag");
+            // 优先使用宿主指定的环境变量 RAG_DATA_ROOT；未指定时保持原行为（程序目录下的 rag）
+            var envRoot = Environment.GetEnvironmentVariable("RAG_DATA_ROOT");
+            _rootDir = string.IsNullOrWhiteSpace(envRoot)
+                ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "rag")
+                : Path.GetFullPath(envRoot);
             _metaPath = Path.Combine(_rootDir, "knowledge_bases.json");
             LoadOrCreateMeta();
         }

@@ -52,8 +52,8 @@ namespace RagSystem.Threading
             _writeSemaphore = new SemaphoreSlim(_maxWriteConcurrency, _maxWriteConcurrency);
             _readSemaphore = new SemaphoreSlim(_maxReadConcurrency, _maxReadConcurrency);
             
-            Console.WriteLine($"[ThreadPool] 初始化: 写并发={_maxWriteConcurrency}, 读并发={_maxReadConcurrency}");
-            Console.WriteLine($"[ThreadPool] CPU核心: {Environment.ProcessorCount}, 平台: {RuntimeInformation.OSDescription}");
+            RagLog.WriteLine($"[ThreadPool] 初始化: 写并发={_maxWriteConcurrency}, 读并发={_maxReadConcurrency}");
+            RagLog.WriteLine($"[ThreadPool] CPU核心: {Environment.ProcessorCount}, 平台: {RuntimeInformation.OSDescription}");
 
             // 定时资源监控（每10秒）
             _monitorTimer = new System.Timers.Timer(10_000);
@@ -116,7 +116,7 @@ namespace RagSystem.Threading
             // 内存低于 500MB 时，记录警告（不再动态缩减信号量，避免槽位泄露）
             if (availMB < 500)
             {
-                Console.WriteLine($"[ThreadPool] ⚠️ 内存偏低({availMB}MB)，请关注资源使用");
+                RagLog.WriteLine($"[ThreadPool] ⚠️ 内存偏低({availMB}MB)，请关注资源使用");
             }
 
             // 清理已完成超过5分钟的任务记录
@@ -131,7 +131,7 @@ namespace RagSystem.Threading
 
             if (expired.Count > 0 || pendingTasks > 0)
             {
-                Console.WriteLine($"[ThreadPool] 监控: 写={activeWrites}/{_maxWriteConcurrency}, " +
+                RagLog.WriteLine($"[ThreadPool] 监控: 写={activeWrites}/{_maxWriteConcurrency}, " +
                     $"读={activeReads}/{_maxReadConcurrency}, 排队={pendingTasks}, " +
                     $"清理={expired.Count}, 可用内存={availMB}MB");
             }
@@ -328,7 +328,7 @@ namespace RagSystem.Threading
             };
             _tasks[taskId] = managedTask;
 
-            Console.WriteLine($"[ThreadPool] 并行批处理: {description}, 共 {items.Count} 项, " +
+            RagLog.WriteLine($"[ThreadPool] 并行批处理: {description}, 共 {items.Count} 项, " +
                 $"批次大小={batch}, 总批次={totalBatches}");
 
             try
@@ -360,7 +360,7 @@ namespace RagSystem.Threading
                         }
                         catch (Exception ex)
                         {
-                            Console.WriteLine($"[ThreadPool] 批处理单项失败: {ex.Message}");
+                            RagLog.WriteLine($"[ThreadPool] 批处理单项失败: {ex.Message}");
                             Interlocked.Increment(ref failed);
                             return false;
                         }
@@ -382,7 +382,7 @@ namespace RagSystem.Threading
                 managedTask.Status = TaskStatus.Completed;
                 managedTask.CompletedAt = DateTime.Now;
 
-                Console.WriteLine($"[ThreadPool] 批处理完成: {description}, " +
+                RagLog.WriteLine($"[ThreadPool] 批处理完成: {description}, " +
                     $"成功={processed}, 失败={failed}, 跳过={skipped}");
 
                 return new BatchResult
@@ -398,7 +398,7 @@ namespace RagSystem.Threading
             {
                 managedTask.Status = TaskStatus.Cancelled;
                 managedTask.CompletedAt = DateTime.Now;
-                Console.WriteLine($"[ThreadPool] 批处理已取消: {description}");
+                RagLog.WriteLine($"[ThreadPool] 批处理已取消: {description}");
                 throw;
             }
             catch (Exception ex)
@@ -406,7 +406,7 @@ namespace RagSystem.Threading
                 managedTask.Status = TaskStatus.Failed;
                 managedTask.CompletedAt = DateTime.Now;
                 managedTask.ErrorMessage = ex.Message;
-                Console.WriteLine($"[ThreadPool] 批处理失败: {description} - {ex.Message}");
+                RagLog.WriteLine($"[ThreadPool] 批处理失败: {description} - {ex.Message}");
                 throw;
             }
         }
@@ -423,7 +423,7 @@ namespace RagSystem.Threading
             if (_tasks.TryGetValue(taskId, out var task))
             {
                 task.CancellationTokenSource.Cancel();
-                Console.WriteLine($"[ThreadPool] 已取消任务: {taskId} ({task.Description})");
+                RagLog.WriteLine($"[ThreadPool] 已取消任务: {taskId} ({task.Description})");
                 return true;
             }
             return false;
@@ -490,7 +490,7 @@ namespace RagSystem.Threading
             int activeWrites = Interlocked.CompareExchange(ref _activeWriteCount, 0, 0);
             if (activeWrites > 0)
             {
-                Console.WriteLine($"[ThreadPool] ⚠️ 当前有 {activeWrites} 个活跃写任务，暂不调整并发数");
+                RagLog.WriteLine($"[ThreadPool] ⚠️ 当前有 {activeWrites} 个活跃写任务，暂不调整并发数");
                 return;
             }
 
@@ -502,7 +502,7 @@ namespace RagSystem.Threading
 
             _maxWriteConcurrency = newMax;
             _writeSemaphore = new SemaphoreSlim(newMax, newMax);
-            Console.WriteLine($"[ThreadPool] 写并发调整: {oldMax} → {newMax}（信号量已重建）");
+            RagLog.WriteLine($"[ThreadPool] 写并发调整: {oldMax} → {newMax}（信号量已重建）");
         }
 
         /// <summary>
@@ -511,7 +511,7 @@ namespace RagSystem.Threading
         /// </summary>
         private void RecoverWriteSemaphore()
         {
-            Console.WriteLine("[ThreadPool] 🔄 正在恢复写信号量...");
+            RagLog.WriteLine("[ThreadPool] 🔄 正在恢复写信号量...");
             
             // 取消所有 Pending 状态的写任务
             var pendingWrites = _tasks.Where(t => 
@@ -522,7 +522,7 @@ namespace RagSystem.Threading
                 kv.Value.CancellationTokenSource.Cancel();
                 kv.Value.Status = TaskStatus.Cancelled;
                 kv.Value.CompletedAt = DateTime.Now;
-                Console.WriteLine($"[ThreadPool] 已取消排队任务: {kv.Value.Description}");
+                RagLog.WriteLine($"[ThreadPool] 已取消排队任务: {kv.Value.Description}");
             }
             
             // 重建信号量
@@ -530,7 +530,7 @@ namespace RagSystem.Threading
             try { _writeSemaphore.Dispose(); } catch { }
             _writeSemaphore = new SemaphoreSlim(_maxWriteConcurrency, _maxWriteConcurrency);
             
-            Console.WriteLine($"[ThreadPool] ✅ 信号量已重建（最大并发={_maxWriteConcurrency}，已取消 {pendingWrites.Count} 个排队任务）");
+            RagLog.WriteLine($"[ThreadPool] ✅ 信号量已重建（最大并发={_maxWriteConcurrency}，已取消 {pendingWrites.Count} 个排队任务）");
         }
 
         /// <summary>
@@ -538,7 +538,7 @@ namespace RagSystem.Threading
         /// </summary>
         public void Shutdown()
         {
-            Console.WriteLine("[ThreadPool] 正在关闭...");
+            RagLog.WriteLine("[ThreadPool] 正在关闭...");
             _monitorTimer.Stop();
             _monitorTimer.Dispose();
 
@@ -555,7 +555,7 @@ namespace RagSystem.Threading
             _writeSemaphore.Dispose();
             _readSemaphore.Dispose();
 
-            Console.WriteLine("[ThreadPool] 已关闭，所有线程已注销");
+            RagLog.WriteLine("[ThreadPool] 已关闭，所有线程已注销");
         }
 
         #endregion

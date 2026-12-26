@@ -111,15 +111,12 @@ namespace RagSystem.Config
     }
 
     /// <summary>
-    /// WebUI 配置：开关、认证、外观
+    /// WebUI 配置：开关与外观（v1.1 已删除密码登录设计，不再有 password_hash 字段）
     /// </summary>
     public class WebUIConfig
     {
         [JsonPropertyName("enabled")]
         public bool Enabled { get; set; } = true; // 是否开启 WebUI
-
-        [JsonPropertyName("password_hash")]
-        public string PasswordHash { get; set; } = ""; // SHA256 哈希密码，空=首次未设置
 
         [JsonPropertyName("avatar_path")]
         public string AvatarPath { get; set; } = "/assets/avatar.png"; // 头像路径
@@ -148,9 +145,15 @@ namespace RagSystem.Config
 
         private ConfigManager()
         {
-            // 确保跨平台（Windows/Linux）路径兼容
-            _configFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
+            // 优先使用宿主指定的环境变量 RAG_CONFIG_PATH；未指定时保持原行为（程序目录下的 config.json）
+            var envPath = Environment.GetEnvironmentVariable("RAG_CONFIG_PATH");
+            _configFilePath = string.IsNullOrWhiteSpace(envPath)
+                ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName)
+                : Path.GetFullPath(envPath);
         }
+
+        /// <summary>配置文件完整路径。</summary>
+        public string ConfigFilePath => _configFilePath;
 
         /// <summary>
         /// 初始化配置（主程序启动时第一步调用）
@@ -172,21 +175,21 @@ namespace RagSystem.Config
                 {
                     string json = File.ReadAllText(_configFilePath);
                     Config = JsonSerializer.Deserialize<AppConfig>(json);
-                    Console.WriteLine("[Config] 成功读取本地配置文件 config.json");
+                    RagLog.WriteLine("[Config] 成功读取本地配置文件 config.json");
                     
                     // 验证并修复配置（处理旧版本配置文件缺少新字段的情况）
                     ValidateAndFixConfig();
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[Config] 配置文件解析失败: {ex.Message}，将重置为默认配置。");
+                    RagLog.WriteLine($"[Config] 配置文件解析失败: {ex.Message}，将重置为默认配置。");
                     Config = new AppConfig();
                     SaveConfig();
                 }
             }
             else
             {
-                Console.WriteLine("[Config] 未找到 config.json，正在生成默认配置文件...");
+                RagLog.WriteLine("[Config] 未找到 config.json，正在生成默认配置文件...");
                 Config = new AppConfig();
                 SaveConfig();
             }
@@ -209,7 +212,7 @@ namespace RagSystem.Config
             // 检查是否有 model 节点
             if (!root.TryGetProperty("model", out var modelNode))
             {
-                Console.WriteLine("[Config] 检测到缺少 model 配置节，使用默认值");
+                RagLog.WriteLine("[Config] 检测到缺少 model 配置节，使用默认值");
                 Config.Model = defaultConfig.Model;
                 needSave = true;
             }
@@ -218,25 +221,25 @@ namespace RagSystem.Config
                 // 词嵌入配置验证 - 检查原始 JSON 中是否包含字段
                 if (!modelNode.TryGetProperty("embedding_provider", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 embedding_provider 字段，使用默认值: ollama");
+                    RagLog.WriteLine("[Config] 检测到缺少 embedding_provider 字段，使用默认值: ollama");
                     Config.Model.EmbeddingProvider = defaultConfig.Model.EmbeddingProvider;
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("embedding_api_url", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 embedding_api_url 字段，使用默认值");
+                    RagLog.WriteLine("[Config] 检测到缺少 embedding_api_url 字段，使用默认值");
                     Config.Model.EmbeddingApiUrl = defaultConfig.Model.EmbeddingApiUrl;
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("embedding_api_key", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 embedding_api_key 字段，使用默认值: 空");
+                    RagLog.WriteLine("[Config] 检测到缺少 embedding_api_key 字段，使用默认值: 空");
                     Config.Model.EmbeddingApiKey = "";
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("embedding_model_name", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 embedding_model_name 字段，使用默认值: nomic-embed-text");
+                    RagLog.WriteLine("[Config] 检测到缺少 embedding_model_name 字段，使用默认值: nomic-embed-text");
                     Config.Model.EmbeddingModelName = defaultConfig.Model.EmbeddingModelName;
                     needSave = true;
                 }
@@ -244,25 +247,25 @@ namespace RagSystem.Config
                 // 重排序配置验证
                 if (!modelNode.TryGetProperty("rerank_provider", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 rerank_provider 字段，使用默认值: ollama");
+                    RagLog.WriteLine("[Config] 检测到缺少 rerank_provider 字段，使用默认值: ollama");
                     Config.Model.RerankProvider = defaultConfig.Model.RerankProvider;
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("rerank_api_url", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 rerank_api_url 字段，使用默认值");
+                    RagLog.WriteLine("[Config] 检测到缺少 rerank_api_url 字段，使用默认值");
                     Config.Model.RerankApiUrl = defaultConfig.Model.RerankApiUrl;
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("rerank_api_key", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 rerank_api_key 字段，使用默认值: 空");
+                    RagLog.WriteLine("[Config] 检测到缺少 rerank_api_key 字段，使用默认值: 空");
                     Config.Model.RerankApiKey = "";
                     needSave = true;
                 }
                 if (!modelNode.TryGetProperty("rerank_model_name", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 rerank_model_name 字段，使用默认值: ms-marco-MiniLM-L-6-v2");
+                    RagLog.WriteLine("[Config] 检测到缺少 rerank_model_name 字段，使用默认值: ms-marco-MiniLM-L-6-v2");
                     Config.Model.RerankModelName = defaultConfig.Model.RerankModelName;
                     needSave = true;
                 }
@@ -271,7 +274,7 @@ namespace RagSystem.Config
             // 验证 Service 配置
             if (!root.TryGetProperty("service", out var serviceNode))
             {
-                Console.WriteLine("[Config] 检测到缺少 service 配置节，使用默认值");
+                RagLog.WriteLine("[Config] 检测到缺少 service 配置节，使用默认值");
                 Config.Service = defaultConfig.Service;
                 needSave = true;
             }
@@ -280,13 +283,13 @@ namespace RagSystem.Config
                 // 分块配置验证
                 if (!serviceNode.TryGetProperty("chunk_size", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 chunk_size 字段，使用默认值: 500");
+                    RagLog.WriteLine("[Config] 检测到缺少 chunk_size 字段，使用默认值: 500");
                     Config.Service.ChunkSize = defaultConfig.Service.ChunkSize;
                     needSave = true;
                 }
                 if (!serviceNode.TryGetProperty("chunk_overlap", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 chunk_overlap 字段，使用默认值: 50");
+                    RagLog.WriteLine("[Config] 检测到缺少 chunk_overlap 字段，使用默认值: 50");
                     Config.Service.ChunkOverlap = defaultConfig.Service.ChunkOverlap;
                     needSave = true;
                 }
@@ -294,7 +297,7 @@ namespace RagSystem.Config
                 // Alist 备份配置验证
                 if (!serviceNode.TryGetProperty("alist_api_url", out _))
                 {
-                    Console.WriteLine("[Config] 检测到缺少 alist_api_url 字段，使用默认值");
+                    RagLog.WriteLine("[Config] 检测到缺少 alist_api_url 字段，使用默认值");
                     Config.Service.AlistApiUrl = defaultConfig.Service.AlistApiUrl;
                     needSave = true;
                 }
@@ -333,12 +336,12 @@ namespace RagSystem.Config
             // 如果有任何修复，保存配置文件
             if (needSave)
             {
-                Console.WriteLine("[Config] 配置文件已自动修复并补充缺失字段");
+                RagLog.WriteLine("[Config] 配置文件已自动修复并补充缺失字段");
                 SaveConfig();
             }
             else
             {
-                Console.WriteLine("[Config] 配置文件完整性验证通过");
+                RagLog.WriteLine("[Config] 配置文件完整性验证通过");
             }
         }
 
@@ -354,7 +357,7 @@ namespace RagSystem.Config
             };
             string json = JsonSerializer.Serialize(Config, options);
             File.WriteAllText(_configFilePath, json);
-            Console.WriteLine($"[Config] 配置文件已生成/更新至: {_configFilePath}");
+            RagLog.WriteLine($"[Config] 配置文件已生成/更新至: {_configFilePath}");
         }
 
         /// <summary>
@@ -429,7 +432,7 @@ namespace RagSystem.Config
                 string lower = stripped.ToLowerInvariant();
                 if (lower.StartsWith("embedding_") || lower.StartsWith("rerank_"))
                     group = "model";
-                else if (lower == "enabled" || lower.StartsWith("webui_") || lower.Contains("password_hash") || lower.Contains("avatar") || lower.Contains("background"))
+                else if (lower == "enabled" || lower.StartsWith("webui_") || lower.Contains("avatar") || lower.Contains("background"))
                     group = "webui";
 
                 // 转回 snake_case 属性名（已经是的就直接用）
@@ -460,7 +463,7 @@ namespace RagSystem.Config
                     string group = "service";
                     if (key.StartsWith("embedding_") || key.StartsWith("rerank_"))
                         group = "model";
-                    else if (key == "enabled" || key.StartsWith("webui_") || key.Contains("password") || key.Contains("avatar") || key.Contains("background"))
+                    else if (key == "enabled" || key.StartsWith("webui_") || key.Contains("avatar") || key.Contains("background"))
                         group = "webui";
 
                     if (ApplySingleField(group, key, prop.Value)) count++;
@@ -595,7 +598,7 @@ namespace RagSystem.Config
                 }
                 else if (group == "webui")
                 {
-                    // webui 分组暂不通过环境变量更新（密码修改走专用接口 /api/auth/change-password）
+                    // webui 分组只保留开关（v1.1 已删除密码登录）
                     if (snakeKey == "enabled")
                     {
                         Config.WebUI.Enabled = value.GetBoolean();
@@ -685,10 +688,10 @@ namespace RagSystem.Config
             SetEnv("RAG_ALIST_BACKUP_REMOTE_PATH", Config.Service.AlistBackupRemotePath);
             SetEnv("RAG_ALIST_BACKUP_INTERVAL_HOURS", Config.Service.AlistBackupIntervalHours.ToString());
 
-            Console.WriteLine("[Config] 核心运行参数已同步至内置环境变量，全模块可共享读取。");
-            Console.WriteLine($"[Config] 词嵌入: provider={Config.Model.EmbeddingProvider}, model={Config.Model.EmbeddingModelName}");
-            Console.WriteLine($"[Config] 重排序: provider={Config.Model.RerankProvider}, model={Config.Model.RerankModelName}");
-            Console.WriteLine($"[Config] 分块: chunk_size={Config.Service.ChunkSize}, chunk_overlap={Config.Service.ChunkOverlap}");
+            RagLog.WriteLine("[Config] 核心运行参数已同步至内置环境变量，全模块可共享读取。");
+            RagLog.WriteLine($"[Config] 词嵌入: provider={Config.Model.EmbeddingProvider}, model={Config.Model.EmbeddingModelName}");
+            RagLog.WriteLine($"[Config] 重排序: provider={Config.Model.RerankProvider}, model={Config.Model.RerankModelName}");
+            RagLog.WriteLine($"[Config] 分块: chunk_size={Config.Service.ChunkSize}, chunk_overlap={Config.Service.ChunkOverlap}");
         }
 
         private void SetEnv(string key, string value)

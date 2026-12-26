@@ -1,5 +1,6 @@
 ﻿# 喵~ c#\_rag
 
+
 **一个用 C# 构建的开源 RAG 库，可跨平台部署，Alist 增量备份（含有 AIGC 构建）**
 
 ![C#](https://img.shields.io/badge/C%23-.NET%208.0-239120?style=flat-square&logo=csharp)
@@ -32,6 +33,8 @@
 1.支持本地备份，多样云备份接口
 2.为数据增加查找权限
 
+v2.0 ** 测试版本
+在1.2.1基础上更新了图文混合入库/检索模式，重写了web
 ---
 
 ## 📖 项目介绍
@@ -40,7 +43,7 @@
 
 - **A 库（OffsetIndex）**：以 JSON 格式存储每条数据的元信息，包括 `uid`（唯一标识）、`text`（原始文本）、`source`（来源）、`category`（分类）、`chunk_index`（分块序号）、`offset`（在 B 库中的偏移量）等。超出长度阈值则自动分片。
 - **B 库（VectorData）**：以紧凑的二进制格式存储 float32 向量数据，按固定步长顺序排列，支持 AVX2 SIMD 加速检索。不支持图片视频等，支持非结构化文档（TXT、PDF、EPUB、DOCX）。
-
+- **C库 （photo Data）**   以紧凑的二进制格式存储图片。
 查库所得数据会入 **缓存库（RecallCache）**，下次优先从缓存查。多线程加速异步查询，多线程异步嵌入，嵌入完一次性入库。自动增量备份 Alist，支持下载回滚历史操作。
 
 ### 🧩 模块一览
@@ -162,6 +165,58 @@ flowchart TD
     L --> M[回滚完成]
 ```
 
+### 图文混合入库流程（v2.0新增）
+
+```mermaid
+flowchart TD
+    A[接收 ingest_mixed<br/>文本片段与图片] --> B{批次是否为空?}
+    B -->|是| X1[返回 EMPTY_BATCH]
+    B -->|否| C{当前平台可用图片处理?}
+    C -->|非 Windows| X2[返回 IMAGE_UNSUPPORTED_PLATFORM]
+    C -->|是| D[逐张图片校验与压缩<br/>解码 → 尺寸校验 → JPEG 重编码]
+    D --> E{宽或高超过 1920x1080?}
+    E -->|是| X3[整批驳回 IMAGE_TOO_LARGE<br/>不写入任何数据]
+    E -->|否| F[文本分块 chunk_size / chunk_overlap]
+    F --> G[文本多线程并行嵌入]
+    F --> H[图片计算本地感知特征向量<br/>192 维]
+    G --> I[同一批次共享 group_id]
+    H --> I
+    I --> J[A 库: 文本向量<br/>与带 8 字节标头的图片向量]
+    I --> K[B 库: 文本原文与图片说明]
+    I --> L[C 库: 图片二进制<br/>多张存同一文件并记录偏移量]
+    J --> M[写入 offset.index<br/>记录三库偏移量与 vector_kind]
+    K --> M
+    L --> M
+    M --> N[返回入库结果<br/>group_id / text_inserted / image_inserted]
+```
+
+图文混合入库把「文本片段」和「图片」当成同一个批次处理：图片先做校验与压缩，任何一张不合规（宽或高超过 1920x1080、输入超过 32MB、无法解码）都会**整批驳回**，不写入任何数据；通过校验后，文本向量与带 8 字节标头的图片向量写入 A 库，文本原文与图片说明写入 B 库，图片二进制写入 C 库并记录偏移量；同一批次的文本条目与图片条目共享一个 `group_id`，检索时靠它互相找回。
+
+### 图文关联召回流程（v2.0新增）
+
+```mermaid
+flowchart TD
+    A[接收查询] --> B{检索类型?}
+    B -->|文本检索 recall| C[查询文本向量化]
+    C --> D[只在文本向量中检索<br/>跳过带标头的图片向量]
+    D --> E[命中条目按 group_id 查关联图片]
+    E --> F{该组有图片?}
+    F -->|有| G[结果附带 images 列表<br/>含 /api/rag/image 地址]
+    F -->|没有| H[images 为空数组]
+    B -->|图片检索 recall_image| I[查询图片校验压缩并向量化]
+    I --> J[只在图片向量中检索<br/>跳过文本向量]
+    J --> K[命中条目按 group_id 查关联文本]
+    K --> L{该组有文本?}
+    L -->|有| M[结果附带 texts 列表]
+    L -->|没有| N[texts 为空数组]
+    G --> O[可选重排序 / 写缓存 / 返回]
+    H --> O
+    M --> O
+    N --> O
+```
+
+图文关联召回是「分库检索、按组回填」：文本检索只查文本向量，图片检索只查图片向量，两边互不干扰；命中之后再按 `group_id` 把另一侧的数据回填到结果里。只有文本的批次，文本检索照常返回（`images` 为空），图片检索不会命中它；只有图片的批次反之。
+
 ---
 
 ## 🛠 使用示例
@@ -203,12 +258,19 @@ flowchart TD
   },
   "webui": {
     "enabled": true,                       // 是否开启 WebUI
-    "password_hash": "",                   // SHA256 哈希密码（空=首次未设置）
     "avatar_path": "/assets/avatar.png",   // 头像路径
     "background_path": ""                  // 背景图片路径
   }
 }
 ```
+
+> **说明（v2.0）**：配置文件里已经没有 `password_hash` 字段——密码登录设计已删除，页面与接口都不需要登录；
+> 上面的 `ws_ip` / `ws_port` 只是保留字段，当前版本不再起 WebSocket 服务，调用入口是进程内直连与 `POST /api/rag`。
+>
+> `get_config` 返回的 `data` 由三段组成：`model{embedding_*, rerank_*, embedding_configured, rerank_configured}`、
+> `image{max_width, max_height, embedder, vector_dimension}`、`service{…}`（分块/检索参数与 Alist 备份配置，密钥只回传是否已配置的标记）。
+> 其中 `image` 段是**运行时常量、不写进 config.json**：`max_width` / `max_height` 是图片尺寸上限（1920x1080，超限整批驳回），
+> `embedder` / `vector_dimension` 是当前图片向量化器与维度（本地感知特征 192 维）。
 
 ### WebSocket 接口一览
 
@@ -227,31 +289,31 @@ flowchart TD
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `ping` | 心跳检测 | 无 | `{ "pong": true }` |
-| `status` | 系统状态总览 | 无 | 版本、运行时间、分片数、数据量等 |
-| `list_actions` | 列出所有已注册的 action | 无 | action 列表 |
+| `ping` | 心跳检测 | 无 | `message` 为 pong，`data` 返回 `server_time` |
+| `status` | 系统状态总览 | 无 | `online_clients`、`registered_actions`、`uptime` |
+| `list_actions` | 列出所有已注册的 action | 无 | `actions` |
 
 #### 🧠 嵌入（Embedding）
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `test_embedding` | 测试嵌入服务连通性 | 无 | 模型信息、向量维度 |
-| `embedding` | 单文本向量化 | `{ "text": "..." }` | `{ "vector": [...], "dimension": 768 }` |
-| `embedding_batch` | 批量文本向量化 | `{ "texts": ["...", "..."] }` | `{ "vectors": [[...], [...]], "count": 2 }` |
+| `test_embedding` | 测试嵌入服务连通性 | 无 | `success`、`provider`、`api_url`、`model_name`、`vector_dimension` |
+| `embedding` | 单文本向量化 | `{ "text": "..." }` | `vector`、`vector_dimension`、`text_length` |
+| `embedding_batch` | 批量文本向量化 | `{ "texts": ["...", "..."] }` | `vectors`、`count`、`vector_dimension` |
 
 #### 🔄 重排序（Rerank）
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `test_rerank` | 测试重排序服务连通性 | 无 | 模型信息 |
-| `rerank` | 对候选文本重排序 | `{ "query": "...", "documents": ["...", "..."] }` | `{ "results": [{ "text": "...", "score": 0.95 }], ... }` |
+| `test_rerank` | 测试重排序服务连通性 | 无 | `success`、`configured`、`reason`、`provider`、`api_url`、`model_name`、`result_count` |
+| `rerank` | 对候选文本重排序 | `{ "query": "...", "documents": ["...", "..."], "top_k": "可选" }` | `results[{index, document, score}]`、`configured`；未配置时返回 `type=error`、`error_code=RERANK_NOT_CONFIGURED` |
 
 #### 📥 入库（Ingest）
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `ingest` | 文本入库（自动分块+嵌入+写入） | `{ "text": "...", "source": "可选", "kb_id": "可选", "tags": [...], "chunk_size": "可选", "chunk_overlap": "可选" }` | 入库条数、耗时 |
-| `ingest_batch` | 批量文本入库 | `{ "items": [{ "text": "...", "source": "..." }] }` | 批量入库结果 |
+| `ingest`（别名 `ingest_text`、`ingest_file`） | 文本入库（自动分块+嵌入+写入） | `{ "text": "...", "source": "可选", "kb_id": "可选", "tags": [...], "category": "可选", "chunk_size": "可选", "chunk_overlap": "可选", "force": "可选" }` | `success`、`kb_id`、`inserted`、`skipped`、`total_chunks`、`entries[]` |
+| `ingest_batch`（别名 `ingest_files`） | 批量文本入库 | `{ "texts": ["...", "..."] }`（实现只读 `texts`，缺则返回「缺少 texts 数组参数」） | `inserted`、`skipped`、`entries[]` |
 | `ingest_single` | 单条原文入库（不分块） | `{ "text": "...", "source": "可选" }` | 入库结果 |
 
 #### 📄 非结构化文件处理
@@ -260,34 +322,58 @@ flowchart TD
 |---|---|---|---|
 | `file_parse` | 解析非结构化文件 | `{ "file_path": "..." }` | 提取的文本内容 |
 | `file_audit` | 文件文本审核 | `{ "text": "...", "mode": "strict/loose/off" }` | 审核结果 |
-| `file_ingest` | 文件入库（解析+审核+分块+嵌入+写入） | `{ "file_path": "...", "source": "可选" }` | 入库结果 |
+| `file_ingest`（别名 `parse_and_ingest`） | 文件入库（解析+审核+分块+嵌入+写入） | `{ "file_path": "...", "source": "可选", "kb_id": "可选", "tags": [...] }` | 入库结果 |
 | `file_ingest_batch` | 批量文件入库 | `{ "file_paths": ["...", "..."] }` | 批量入库结果 |
 
 #### 🔍 召回检索（Recall）
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `recall` | 完整召回（向量化→检索→重排序→缓存） | `{ "query": "...", "kb_id": "可选", "top_k": 5, "rerank": true, "use_cache": true, "deep_search": false, "tags": [...] }` | `{ "results": [{ "text": "...", "score": 0.95, "rerank_score": 0.98, "source": "..." }], "cache_hit": false }` |
-| `keyword_search` | 关键词检索（聊天文本→提取关键词→FTS倒排索引召回） | `{ "query": "聊天文本", "kb_id": "可选", "top_k": 5, "min_score": 0, "rerank": false, "extract_only": false }` | `{ "keywords": ["关键词1","关键词2"], "results": [{ "text": "...", "score": 2.5, "hit_keywords": ["关键词1"] }] }` |
-| `recall_direct` | 直接召回（跳过 LLM，纯向量检索） | `{ "query": "...", "top_k": 5 }` | 同上 |
-| `recall_stats` | 召回统计信息 | `{ "kb_id": "可选" }` | 缓存命中率、查询次数等 |
+| `recall` | 完整召回（向量化→检索→重排序→缓存） | `{ "query": "...", "kb_id": "可选", "top_k": "可选", "threshold": "可选", "rerank": true, "use_cache": true, "deep_search": false, "tags": [...] }` | `results[]`、`total`、`elapsed_ms`、`embedding_dim`、`reranked`、`rerank{requested, applied, reason}`；每条结果含 `id`、`text`、`score`、`shard_id`、`source`、`category`、`tags`、`chunk_index`、`total_chunks`、`timestamp`、`kind`、`group_id`、`images[]` |
+| `keyword_search`（`extract_only=true` 时即 `extract_keywords`） | 关键词检索（聊天文本→提取关键词→FTS倒排索引召回） | `{ "query": "聊天文本", "kb_id": "可选", "top_k": "可选", "min_score": "可选", "rerank": false, "extract_only": false }` | `keywords[]`、`results[]`、`total`、`elapsed_ms`、`reranked`、`rerank{…}` |
+| `recall_direct` | 直接召回（跳过 LLM 与重排序，纯向量检索；调试用，以分片内第一条向量为查询） | `{ "shard_id": "...", "kb_id": "可选", "top_k": "可选" }`（实现只读 `shard_id`，缺则返回「缺少 shard_id 参数」） | `results[]`、`total_candidates`、`elapsed_ms` |
+| `recall_stats` | 召回统计信息 | `{ "kb_id": "可选" }` | `total_vectors`、`total_shards`、`simd_support`、`shards[]` |
+
+#### 🖼️ 图文混合（v2.0新增）
+
+| Action | 说明 | data 参数 | 返回 |
+|---|---|---|---|
+| `ingest_mixed` | 图片 + 文本同批次入库（图片校验压缩 → 文本分块嵌入 → 图片向量化 → 共享 `group_id` 一次性写入） | `{ "texts": ["..."], "text": "可选单条", "images": [{ "path": "本地路径" } 或 { "data_base64": "…", "name": "可选", "caption": "可选" }], "kb_id": "可选", "source": "可选", "category": "可选", "tags": [...], "chunk_size": "可选", "chunk_overlap": "可选", "group_id": "可选", "force": false }` | `success`、`error_code`、`kb_id`、`group_id`、`text_chunks`、`text_inserted`、`text_skipped`、`image_inserted`、`entries[]` |
+| `recall_image` | 图片检索：只检索图片向量，返回相似图片 + 同组关联文本 | `path` 或 `data_base64`（二选一）、`name?`、`kb_id?`、`top_k?`、`threshold?`（默认 0）、`tags[]?`、`max_related_texts?`、`include_image_data?` | `success`、`error_code`、`kb_id`、`query_name`、`query_dim`、`embedder`、`total`、`results[{ id, shard_id, score, group_id, source, tags, image{ name, mime, width, height, bytes, caption, url, data_base64? }, texts[{ id, text, source, tags, chunk_index, total_chunks, timestamp }] }]` |
+| `image_get` | 读取一张入库图片的二进制（从 C 库按偏移量读取） | `kb_id`、`entry_id` | `kb_id`、`entry_id`、`mime`、`bytes`、`data_base64`；不存在时返回 `IMAGE_NOT_FOUND` |
+
+图片入库限制：宽或高超过 1920x1080、输入超过 32MB、无法解码的图片整批驳回（`IMAGE_TOO_LARGE` / `IMAGE_TOO_LARGE_BYTES` / `IMAGE_UNSUPPORTED`）；非 Windows 平台返回 `IMAGE_UNSUPPORTED_PLATFORM`。
+其余错误码：`EMPTY_BATCH`、`KB_NOT_FOUND`、`IMAGE_EMPTY`、`IMAGE_PROCESS_FAILED`、`EMBEDDING_MISMATCH`、`EMBEDDING_FAILED`、`IMAGE_EMBED_FAILED`、`WRITE_FAILED`，以及请求层面的 `IMAGE_INVALID_BASE64`、`IMAGE_FILE_NOT_FOUND`、`IMAGE_SOURCE_MISSING`。
+文本检索 `recall` 只查文本向量、图片检索 `recall_image` 只查图片向量；命中后按 `group_id` 回填另一侧，另一侧不存在时对应数组为空。
+
+#### 🗂️ 知识库管理
+
+| Action | 说明 | data 参数 | 返回 |
+|---|---|---|---|
+| `kb_list` | 知识库列表 | 无 | `knowledge_bases[{id, name, description, created_at, updated_at, is_default, entry_count, shard_count, fts_docs, fts_terms, text_count, image_count}]` |
+| `kb_create` | 创建知识库 | `{ "name": "...", "description": "可选", "kb_id": "可选" }` | `knowledge_base` |
+| `kb_update` | 更新知识库 | `{ "kb_id": "...", "name": "可选", "description": "可选" }` | `message` |
+| `kb_delete` | 删除知识库（`default` 不可删） | `{ "kb_id": "..." }` | `message` |
+| `kb_status` | 知识库状态 | `{ "kb_id": "..." }` | 状态 |
+| `list_kb_contents` | 分页浏览知识库条目 | `{ "kb_id": "...", "page": "可选", "page_size": "可选", "include_text": "可选" }` | `total`、`page`、`page_size`、`total_pages`、`entries[]`（条目含 `kind`、`group_id`、`image_name`、`image_mime`、`image_width`、`image_height`、`image_bytes`、`image_url`） |
 
 #### 💾 数据库管理
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `db_status` | 数据库状态 | 无 | 分片数、数据量、磁盘占用 |
-| `db_index` | 数据库索引列表 | 无 | 所有分片信息 |
-| `db_delete` | 删除指定数据 | `{ "uid": "..." }` | 删除结果 |
-| `db_rebuild` | 重建索引 | 无 | 重建结果 |
-| `db_read` | 读取分片内容 | `{ "shard_id": "..." }` | 分片内的文本数据 |
+| `db_status` | 数据库状态 | `{ "kb_id": "..." }`（`all` 表示聚合全部知识库） | `rag_path`、`total_shards`、`total_entries`、`fts_docs`、`fts_terms`、`disk_usage_mb`、`shards[]` |
+| `db_index` | 主索引详情 | `{ "kb_id": "可选" }` | `kb_id`、`version`、`created_at`、`updated_at`、`total_shards`、`total_entries`、`shards` |
+| `db_delete`（别名 `delete_entry`） | 软删除条目 | `{ "entry_id": "...", "kb_id": "可选", "shard_id": "可选" }`（实现只读 `entry_id`，缺则返回「缺少 entry_id 参数」） | `message` |
+| `db_rebuild` | 从 A/B/C 库重建偏移索引 | `{ "kb_id": "可选", "shard_id": "可选" }` | `kb_id`、`shard_id`、`entry_count`、`updated_at` |
+| `db_read` | 读取条目内容 | `{ "kb_id": "...", "shard_id": "...", "entry_id": "可选" }`（实现同时要求 `shard_id` 与 `entry_id`） | `entry_id`、`shard_id`、`vector_dimension`、`vector`、`text`、`text_length` |
 | `vector_benchmark` | 向量检索性能基准测试 | 无 | 检索速度、SIMD 模式等 |
 
 #### ⚙️ 配置管理
 
 | Action | 说明 | data 参数 | 返回 |
 |---|---|---|---|
-| `get_config` | 获取当前配置 | 无 | 完整配置对象 |
+| `get_config` | 获取当前配置 | 无 | `model{…}`、`image{max_width, max_height, embedder, vector_dimension}`、`service{…}` |
+| `get_env_descriptions` | 配置项说明（v2.0新增） | 无 | `env_descriptions[{key, path, group, label, desc, default, options?, type?}]` |
 | `update_config` | 更新配置（部分更新） | `{ "key": "value", ... }` | 更新结果 |
 
 #### 🧵 线程管理
@@ -299,6 +385,8 @@ flowchart TD
 | `thread_cancel` | 取消指定任务 | `{ "task_id": "..." }` | 取消结果 |
 | `thread_adjust` | 动态调整线程数 | `{ "max_threads": 8 }` | 调整结果 |
 
+> `thread_*` 在 v2.0未改动，参数与返回结构见 `WS接口调用指南.md`（接口描述文档 §2.8 同样以该文档为准）。
+
 #### 💿 Alist 备份
 
 | Action | 说明 | data 参数 | 返回 |
@@ -308,6 +396,16 @@ flowchart TD
 | `backup_restore` | 回滚到指定版本 | `{ "version": "..." }` | 恢复结果 |
 | `backup_cleanup` | 清理旧备份 | `{ "keep": 5 }` | 清理结果 |
 | `backup_status` | 备份状态 | 无 | 上次备份时间、下次备份时间 |
+| `backup_kb` | 备份指定知识库 | 见 `WS接口调用指南.md` | 备份结果 |
+| `restore_kb` | 回滚指定知识库 | 见 `WS接口调用指南.md` | 回滚结果 |
+| `list_kb_backups` | 查询知识库的备份版本 | 见 `WS接口调用指南.md` | 备份版本列表 |
+| `backup_all` | 备份全部知识库 | 见 `WS接口调用指南.md` | 备份结果 |
+| `create_backup_all` | 创建全量备份 | 见 `WS接口调用指南.md` | 备份结果 |
+| `list_all_backups` | 查询全量备份列表 | 见 `WS接口调用指南.md` | 备份版本列表 |
+| `restore_all` | 回滚全部知识库 | 见 `WS接口调用指南.md` | 回滚结果 |
+| `alist_login` | Alist 登录 | 见 `WS接口调用指南.md` | 登录结果 |
+
+> `backup_*`、`backup_kb`、`restore_kb`、`list_kb_backups`、`backup_all`、`create_backup_all`、`list_all_backups`、`restore_all`、`alist_login` 在 v2.0未改动，参数与返回结构见 `WS接口调用指南.md`。
 
 #### 🌐 HTTP REST API
 
@@ -323,6 +421,31 @@ WebUI 使用的 HTTP 接口：
 | `GET` | `/api/config` | 获取配置 |
 | `POST` | `/api/config` | 更新配置 |
 | `GET` | `/api/status` | 系统状态 |
+
+> **v2.0变更**：上表中的 `/api/auth/*` 五个接口属于已删除的密码登录设计，当前版本不再提供；
+> `/api/config` 与 `/api/status` 保留，由 cat_rag 自带的 Web 服务提供。
+
+当前版本（v2.0/ 独立发布版）实际提供的 HTTP 接口（默认地址 `http://127.0.0.1:3088/`）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/` | 喵~ c#_rag 管理页面（内嵌 `webui.html`，无密码登录） |
+| `POST` | `/api/rag` | action 调用入口：请求体 `{ "action": "...", "request_id": "可选", "data": { } }`，响应 `{ "type": "response\|error", "action", "request_id", "message", "data" }`；本地模式进程内直连，远程模式转发到远程 RAG 库 |
+| `GET` | `/api/status` | `{ status, server, version, mcp_endpoint, rag{ running, mode, description, web_url, api_url, data_root, default_kb, log_file } }` |
+| `GET` | `/api/config` | `{ config: <get_config.data>, env_descriptions: [...] }` |
+| `POST` | `/api/config` | 请求体同 `update_config` 的 data；返回 `{ success, message }` |
+| `GET` | `/api/kb/list` | 同 `kb_list` 的 data |
+| `GET` | `/api/docs` | 文档列表 `{ docs: [文件名…] }`（读取文档目录下的 `*.md`） |
+| `GET` | `/api/docs?name=文件名` | `{ name, content }` |
+| `GET` | `/api/rag/image?kb_id=&entry_id=` | 入库图片的二进制（`Cache-Control: max-age=3600`）；`recall` / `recall_image` 结果里的 `image.url` 就是这个相对路径 |
+| `GET` | `/api/kb/{id}/export_text` | 导出知识库全部文本（`text/plain` 附件） |
+| `GET` | `/api/kb/{id}/zip` | 下载整库 ZIP（含 `kb_manifest.json`） |
+| `POST` | `/api/kb/{id}/zip[?force=1]` | 上传 ZIP 覆盖知识库；`default` 库禁止覆盖；来源库不一致返回 409 `KB_ID_MISMATCH` |
+| `GET` | `/api/logs` | `{ lines: [最近 200 行], remote }` |
+| `POST` | `/api/logs/clear` | 清空日志缓冲 |
+
+安全约束：只接受本机 Origin（带非本机 Origin 的请求返回 403）；默认只监听回环地址；无密码登录，因此不要把监听地址改成对外地址。
+接口清单与 `项目文档\RAG库接口描述.md` 保持一致（该文档为接口的权威描述）。
 
 ---
 
@@ -373,46 +496,11 @@ rag_server.exe --reset-password
 
 ---
 
-## 📊 性能参考
-
-### 支持多少用户？
-
-根据压力测试数据（25,192 条数据，768 维向量，AVX2 加速）：
-
-| 使用场景 | 推荐并发用户数 | 说明 |
-|---|---|---|
-| **个人/开发调试** | 1 人 | 延迟约 300ms，体验流畅 |
-| **小型团队** | 2~4 人 | 平均延迟 300~330ms，成功率 90%+ |
-| **中型团队** | 4~8 人 | 需配合速率限制，建议限制 QPS ≤ 12 |
-| **高并发场景** | 不推荐直连 | 建议前置 Nginx 限流 + 缓存层 |
-
-### 调用量参考
-
-| 指标 | 数值 | 说明 |
-|---|---|---|
-| **单用户 QPS** | ~3.4 次/秒 | 串行调用 |
-| **峰值 QPS** | ~16 次/秒 | 16 并发时 |
-| **平均响应延迟** | 300~400ms | 包含嵌入 + 检索 + 重排序全链路 |
-| **P95 延迟** | 389~582ms | 95% 的请求在此延迟内完成 |
-| **磁盘占用** | ~118.6 MB / 25K 条 | 约 4.7 KB/条 |
-
-### 性能瓶颈
-
-当前瓶颈主要在 **嵌入 API 的速率限制**（429 Too Many Requests），而非本系统本身：
-
-- 并发 1~2 时：100% 成功率，系统稳定
-- 并发 4+ 时：嵌入 API 开始限流，出现 429 错误
-- 并发 16 时：50% 请求因 API 限流失败
-
-**优化建议**：
-- 🔧 本地嵌入模型（如 Ollama）可适当提高并发上限
-- 🔧 云端 API（如百炼）需关注 QPS 配额
-- 💡 启用缓存（`use_cache=true`）可显著减少重复查询的 API 调用
-- 💡 考虑增加嵌入服务的实例数来水平扩展
-
----
-
 ## 🔑 忘记密码怎么办？
+
+> ⚠️ 本节为 v1 遗留内容，已废弃。当前版本（v2.0/ 独立发布版）已删除密码登录设计：
+> 页面与接口都不需要登录，本节涉及的「重置密码」「清空密码」命令（`--reset-password`）与 `webui.password_hash` 配置项均已移除，不再适用。
+> 以下原文仅作为历史说明保留。
 
 ### 方法一：命令行重置（推荐）
 

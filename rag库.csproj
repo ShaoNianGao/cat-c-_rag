@@ -1,31 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <!-- 唯一框架声明，不要 TargetFrameworkVersion -->
-    <TargetFramework>net8.0</TargetFramework>
+    <!--
+      v1.1 改动说明（Dream EDA 集成）与 v1.1 收尾（独立发布形态）：
+      1) 由独立可执行工程改为库工程：原 WebSocket 宿主、守护进程模式与密码登录已移除，
+         全部 action 由 Dream EDA 在进程内直接调用（见 RagSystem.Bridge.cs）。
+      2) 目标框架与 Dream EDA 对齐为 net10.0。
+      3) 程序集名改为 cat_rag（与目录名一致）；命名空间保持原样（rag库 / RagSystem.*）。
+      4) webui.html 改为嵌入资源，由 cat_rag 自带的 Web 服务（RagSystem.WebHost.cs）提供访问。
+      5) v1.1 收尾：HTTP 服务能力下沉到本库（RagSystem.Web.RagWebServer），Dream EDA 的 RagWebHost
+         改为薄封装；独立可执行入口由 src\cat_rag_server（cat_rag_server.exe / cat_rag_server）提供，
+         宿主逻辑见 RagSystem.Standalone.cs，默认配置生成见 RagSystem.DefaultConfig.cs。
+    -->
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>rag库</RootNamespace>
-    <AssemblyName>rag库</AssemblyName>
+    <AssemblyName>cat_rag</AssemblyName>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <!-- 单文件发布配置 -->
-    <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>true</SelfContained>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <PublishTrimmed>false</PublishTrimmed>
+    <Version>1.1.1</Version>
+    <AssemblyVersion>1.1.1.0</AssemblyVersion>
+    <FileVersion>1.1.1.0</FileVersion>
   </PropertyGroup>
 
-  <!-- 这里放你所有 NuGet 包，示例 -->
   <ItemGroup>
-     <!-- FaissNet 已移除，改用纯 C# 向量索引 -->
+    <!-- 图片入库前的尺寸校验与压缩（JPEG 重编码），依赖 GDI+，仅 Windows 可用；非 Windows 平台调用时返回 IMAGE_UNSUPPORTED_PLATFORM -->
+    <PackageReference Include="System.Drawing.Common" Version="10.0.16" />
   </ItemGroup>
+
   <ItemGroup>
-    <!-- 静态文件：复制到输出目录 -->
-    <Content Include="index.html">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="webui.html">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
+    <!-- AKARI 风格 Web 页面（v1.1 重写，无密码登录），以嵌入资源形式随库分发；独立程序与 Dream EDA 共用 -->
+    <EmbeddedResource Include="webui.html" LogicalName="cat_rag.webui.html" />
   </ItemGroup>
 
 </Project>

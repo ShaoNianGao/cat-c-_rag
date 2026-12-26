@@ -67,7 +67,7 @@ namespace RagSystem.Backup
                 }
                 var ragRoot = shardMgr.GetRagRootPath();
 
-                Console.WriteLine($"[AlistBackup] 开始备份，存储名: {config.AlistBackupStorageName}");
+                RagLog.WriteLine($"[AlistBackup] 开始备份，存储名: {config.AlistBackupStorageName}");
 
                 // 1. 加载上次备份状态
                 var lastState = LoadBackupState();
@@ -80,7 +80,7 @@ namespace RagSystem.Backup
 
                 if (changedShards.Count == 0 && !forceFull)
                 {
-                    Console.WriteLine("[AlistBackup] 没有检测到变更，跳过备份");
+                    RagLog.WriteLine("[AlistBackup] 没有检测到变更，跳过备份");
                     result.Message = "没有检测到变更";
                     return result;
                 }
@@ -90,7 +90,7 @@ namespace RagSystem.Backup
                 var zipFileName = $"backup_{timestamp}.zip";
                 var tempZipPath = Path.Combine(Path.GetTempPath(), zipFileName);
 
-                Console.WriteLine($"[AlistBackup] 创建 ZIP 包: {zipFileName}，包含 {changedShards.Count} 个分片");
+                RagLog.WriteLine($"[AlistBackup] 创建 ZIP 包: {zipFileName}，包含 {changedShards.Count} 个分片");
 
                 // 先创建快照副本，避免压缩过程中长时间占用原始文件导致写入失败
                 var snapshotDir = Path.Combine(Path.GetTempPath(), $"rag_backup_snapshot_{timestamp}");
@@ -130,7 +130,7 @@ namespace RagSystem.Backup
                 var zipHash = ComputeFileHash(tempZipPath);
                 var zipSize = new FileInfo(tempZipPath).Length;
 
-                Console.WriteLine($"[AlistBackup] ZIP 包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] ZIP 包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
 
                 // 5. 上传到 Alist
                 var remotePath = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}/{DateTime.Now:yyyy-MM-dd}/{zipFileName}";
@@ -164,13 +164,13 @@ namespace RagSystem.Backup
                 result.ZipSize = zipSize;
                 result.RemotePath = remotePath;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"备份失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -233,7 +233,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 列出备份失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 列出备份失败: {ex.Message}");
             }
 
             return backups;
@@ -259,7 +259,7 @@ namespace RagSystem.Backup
                 var ragRoot = shardMgr.GetRagRootPath();
                 var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
-                Console.WriteLine($"[AlistBackup] 开始恢复: {remotePath}");
+                RagLog.WriteLine($"[AlistBackup] 开始恢复: {remotePath}");
 
                 // 1. 下载 ZIP 文件
                 var downloadSuccess = await DownloadFromAlist(remotePath, tempZipPath);
@@ -272,35 +272,35 @@ namespace RagSystem.Backup
 
                 // 2. 验证 ZIP 完整性
                 var zipHash = ComputeFileHash(tempZipPath);
-                Console.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
 
                 // 3. 清空当前缓存
                 VectorMemoryCache.Clear();
-                Console.WriteLine("[AlistBackup] 已清空内存缓存");
+                RagLog.WriteLine("[AlistBackup] 已清空内存缓存");
 
                 // 4. 备份当前状态（以防恢复失败）
                 var backupDir = ragRoot + "_backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 if (Directory.Exists(ragRoot))
                 {
                     Directory.Move(ragRoot, backupDir);
-                    Console.WriteLine($"[AlistBackup] 已备份当前数据到: {backupDir}");
+                    RagLog.WriteLine($"[AlistBackup] 已备份当前数据到: {backupDir}");
                 }
 
                 // 5. 解压 ZIP 到 rag 目录
                 Directory.CreateDirectory(ragRoot);
                 ZipFile.ExtractToDirectory(tempZipPath, ragRoot);
-                Console.WriteLine($"[AlistBackup] 已解压到: {ragRoot}");
+                RagLog.WriteLine($"[AlistBackup] 已解压到: {ragRoot}");
 
                 // 6. 重新初始化分片管理器
                 shardMgr.Initialize();
-                Console.WriteLine("[AlistBackup] 已重新初始化分片管理器");
+                RagLog.WriteLine("[AlistBackup] 已重新初始化分片管理器");
 
                 // 7. 清理临时文件和备份
                 File.Delete(tempZipPath);
                 if (Directory.Exists(backupDir))
                 {
                     Directory.Delete(backupDir, true);
-                    Console.WriteLine("[AlistBackup] 已清理临时备份");
+                    RagLog.WriteLine("[AlistBackup] 已清理临时备份");
                 }
 
                 sw.Stop();
@@ -308,13 +308,13 @@ namespace RagSystem.Backup
                 result.Message = $"恢复成功，耗时 {sw.Elapsed.TotalSeconds:F1}s";
                 result.RestoredHash = zipHash;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"恢复失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -333,12 +333,12 @@ namespace RagSystem.Backup
                 var backups = await ListBackupsAsync();
                 if (backups.Count <= keepCount)
                 {
-                    Console.WriteLine($"[AlistBackup] 备份数量 ({backups.Count}) 未超过保留数 ({keepCount})，无需清理");
+                    RagLog.WriteLine($"[AlistBackup] 备份数量 ({backups.Count}) 未超过保留数 ({keepCount})，无需清理");
                     return 0;
                 }
 
                 var toDelete = backups.Skip(keepCount).ToList();
-                Console.WriteLine($"[AlistBackup] 将删除 {toDelete.Count} 个旧备份");
+                RagLog.WriteLine($"[AlistBackup] 将删除 {toDelete.Count} 个旧备份");
 
                 foreach (var backup in toDelete)
                 {
@@ -346,11 +346,11 @@ namespace RagSystem.Backup
                     if (success) deletedCount++;
                 }
 
-                Console.WriteLine($"[AlistBackup] 已删除 {deletedCount} 个旧备份");
+                RagLog.WriteLine($"[AlistBackup] 已删除 {deletedCount} 个旧备份");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 清理旧备份失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 清理旧备份失败: {ex.Message}");
             }
 
             return deletedCount;
@@ -385,7 +385,7 @@ namespace RagSystem.Backup
                 }
                 var kbRoot = shardMgr.GetRagRootPath();
 
-                Console.WriteLine($"[AlistBackup] 开始备份知识库: {kbId}，存储名: {config.AlistBackupStorageName}");
+                RagLog.WriteLine($"[AlistBackup] 开始备份知识库: {kbId}，存储名: {config.AlistBackupStorageName}");
 
                 // 1. 扫描知识库当前状态
                 var currentState = ScanKbState(kbRoot);
@@ -393,7 +393,7 @@ namespace RagSystem.Backup
 
                 if (currentState.Shards.Count == 0 && !forceFull)
                 {
-                    Console.WriteLine($"[AlistBackup] 知识库 {kbId} 没有分片，跳过备份");
+                    RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 没有分片，跳过备份");
                     result.Message = "没有分片需要备份";
                     return result;
                 }
@@ -405,7 +405,7 @@ namespace RagSystem.Backup
 
                 if (changedShards.Count == 0 && !forceFull)
                 {
-                    Console.WriteLine($"[AlistBackup] 知识库 {kbId} 没有检测到变更，跳过备份");
+                    RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 没有检测到变更，跳过备份");
                     result.Message = "没有检测到变更";
                     return result;
                 }
@@ -415,7 +415,7 @@ namespace RagSystem.Backup
                 var zipFileName = $"backup_kb_{kbId}_{timestamp}.zip";
                 var tempZipPath = Path.Combine(Path.GetTempPath(), zipFileName);
 
-                Console.WriteLine($"[AlistBackup] 创建知识库 {kbId} 的 ZIP 包: {zipFileName}，包含 {changedShards.Count} 个分片");
+                RagLog.WriteLine($"[AlistBackup] 创建知识库 {kbId} 的 ZIP 包: {zipFileName}，包含 {changedShards.Count} 个分片");
 
                 // 先创建快照副本，避免压缩过程中长时间占用原始文件导致写入失败
                 var snapshotDir = Path.Combine(Path.GetTempPath(), $"rag_backup_kb_snapshot_{kbId}_{timestamp}");
@@ -467,7 +467,7 @@ namespace RagSystem.Backup
                 var zipHash = ComputeFileHash(tempZipPath);
                 var zipSize = new FileInfo(tempZipPath).Length;
 
-                Console.WriteLine($"[AlistBackup] ZIP 包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] ZIP 包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
 
                 // 5. 上传到 Alist（按知识库组织目录）
                 var remotePath = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}/kbs/{kbId}/{DateTime.Now:yyyy-MM-dd}/{zipFileName}";
@@ -501,13 +501,13 @@ namespace RagSystem.Backup
                 result.ZipSize = zipSize;
                 result.RemotePath = remotePath;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"备份失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -540,7 +540,7 @@ namespace RagSystem.Backup
                 var kbRoot = shardMgr.GetRagRootPath();
                 var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_kb_{kbId}_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
-                Console.WriteLine($"[AlistBackup] 开始恢复知识库 {kbId}: {remotePath}");
+                RagLog.WriteLine($"[AlistBackup] 开始恢复知识库 {kbId}: {remotePath}");
 
                 // 1. 下载 ZIP 文件
                 var downloadSuccess = await DownloadFromAlist(remotePath, tempZipPath);
@@ -553,31 +553,31 @@ namespace RagSystem.Backup
 
                 // 2. 验证 ZIP 完整性
                 var zipHash = ComputeFileHash(tempZipPath);
-                Console.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
 
                 // 3. 备份当前知识库状态（以防恢复失败）
                 var backupDir = kbRoot + "_backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 if (Directory.Exists(kbRoot))
                 {
                     Directory.Move(kbRoot, backupDir);
-                    Console.WriteLine($"[AlistBackup] 已备份当前知识库 {kbId} 到: {backupDir}");
+                    RagLog.WriteLine($"[AlistBackup] 已备份当前知识库 {kbId} 到: {backupDir}");
                 }
 
                 // 4. 解压 ZIP 到知识库目录
                 Directory.CreateDirectory(kbRoot);
                 ZipFile.ExtractToDirectory(tempZipPath, kbRoot);
-                Console.WriteLine($"[AlistBackup] 已解压到: {kbRoot}");
+                RagLog.WriteLine($"[AlistBackup] 已解压到: {kbRoot}");
 
                 // 5. 重新初始化该知识库的分片管理器
                 shardMgr.Initialize();
-                Console.WriteLine($"[AlistBackup] 已重新初始化知识库 {kbId} 的分片管理器");
+                RagLog.WriteLine($"[AlistBackup] 已重新初始化知识库 {kbId} 的分片管理器");
 
                 // 6. 清理临时文件和备份
                 File.Delete(tempZipPath);
                 if (Directory.Exists(backupDir))
                 {
                     Directory.Delete(backupDir, true);
-                    Console.WriteLine("[AlistBackup] 已清理临时备份");
+                    RagLog.WriteLine("[AlistBackup] 已清理临时备份");
                 }
 
                 sw.Stop();
@@ -585,13 +585,13 @@ namespace RagSystem.Backup
                 result.Message = $"知识库 {kbId} 恢复成功，耗时 {sw.Elapsed.TotalSeconds:F1}s";
                 result.RestoredHash = zipHash;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"恢复失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -655,7 +655,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 列出知识库 {kbId} 的备份失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 列出知识库 {kbId} 的备份失败: {ex.Message}");
             }
 
             return backups;
@@ -672,11 +672,11 @@ namespace RagSystem.Backup
             try
             {
                 var kbs = KnowledgeBaseManager.Instance.ListKnowledgeBases();
-                Console.WriteLine($"[AlistBackup] 开始全库批量备份，共 {kbs.Count} 个知识库");
+                RagLog.WriteLine($"[AlistBackup] 开始全库批量备份，共 {kbs.Count} 个知识库");
 
                 foreach (var kb in kbs)
                 {
-                    Console.WriteLine($"[AlistBackup] 备份知识库: {kb.Id}");
+                    RagLog.WriteLine($"[AlistBackup] 备份知识库: {kb.Id}");
                     var kbResult = await BackupKbAsync(kb.Id, forceFull);
                     result.Results[kb.Id] = new BackupResult
                     {
@@ -696,13 +696,13 @@ namespace RagSystem.Backup
                 result.Message = $"全库批量备份完成: {successCount}/{result.Results.Count} 个知识库成功，耗时 {sw.Elapsed.TotalSeconds:F1}s";
                 result.ElapsedSeconds = sw.Elapsed.TotalSeconds;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"全库批量备份失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -721,7 +721,7 @@ namespace RagSystem.Backup
             {
                 var tempZipPath = Path.Combine(Path.GetTempPath(), $"restore_all_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
 
-                Console.WriteLine($"[AlistBackup] 开始全库批量恢复: {remotePath}");
+                RagLog.WriteLine($"[AlistBackup] 开始全库批量恢复: {remotePath}");
 
                 // 1. 下载 ZIP 文件
                 var downloadSuccess = await DownloadFromAlist(remotePath, tempZipPath);
@@ -734,11 +734,11 @@ namespace RagSystem.Backup
 
                 // 2. 验证 ZIP 并读取元数据
                 var zipHash = ComputeFileHash(tempZipPath);
-                Console.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] 下载完成，SHA256: {zipHash}");
 
                 // 3. 清空内存缓存
                 VectorMemoryCache.Clear();
-                Console.WriteLine("[AlistBackup] 已清空内存缓存");
+                RagLog.WriteLine("[AlistBackup] 已清空内存缓存");
 
                 // 4. 创建临时解压目录
                 var tempExtractDir = Path.Combine(Path.GetTempPath(), $"restore_all_extract_{DateTime.Now:yyyyMMdd_HHmmss}");
@@ -746,7 +746,7 @@ namespace RagSystem.Backup
 
                 // 5. 解压 ZIP
                 ZipFile.ExtractToDirectory(tempZipPath, tempExtractDir);
-                Console.WriteLine($"[AlistBackup] 已解压到: {tempExtractDir}");
+                RagLog.WriteLine($"[AlistBackup] 已解压到: {tempExtractDir}");
 
                 // 6. 读取元数据获取知识库列表
                 var kbInfoPath = Path.Combine(tempExtractDir, "kb_info.txt");
@@ -772,24 +772,24 @@ namespace RagSystem.Backup
                     return result;
                 }
 
-                Console.WriteLine($"[AlistBackup] 发现 {kbIds.Count} 个知识库: {string.Join(", ", kbIds)}");
+                RagLog.WriteLine($"[AlistBackup] 发现 {kbIds.Count} 个知识库: {string.Join(", ", kbIds)}");
 
                 // 7. 备份并恢复每个知识库
                 foreach (var kbId in kbIds)
                 {
-                    Console.WriteLine($"[AlistBackup] 恢复知识库: {kbId}");
+                    RagLog.WriteLine($"[AlistBackup] 恢复知识库: {kbId}");
                     var kbDir = Path.Combine(tempExtractDir, "kbs", kbId);
                     
                     if (!Directory.Exists(kbDir))
                     {
-                        Console.WriteLine($"[AlistBackup] 知识库 {kbId} 的目录不存在，跳过");
+                        RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 的目录不存在，跳过");
                         result.Results[kbId] = new RestoreResult { Success = false, Message = "备份包中缺少该知识库目录" };
                         continue;
                     }
 
                     if (!KnowledgeBaseManager.Instance.KnowledgeBaseExists(kbId))
                     {
-                        Console.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
+                        RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
                         result.Results[kbId] = new RestoreResult { Success = false, Message = "知识库不存在" };
                         continue;
                     }
@@ -797,7 +797,7 @@ namespace RagSystem.Backup
                     var shardMgr = KnowledgeBaseManager.Instance.GetShardManager(kbId);
                     if (shardMgr == null)
                     {
-                        Console.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
+                        RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 不存在，跳过恢复");
                         result.Results[kbId] = new RestoreResult { Success = false, Message = "知识库不存在" };
                         continue;
                     }
@@ -822,7 +822,7 @@ namespace RagSystem.Backup
                     }
 
                     result.Results[kbId] = new RestoreResult { Success = true, Message = "恢复成功" };
-                    Console.WriteLine($"[AlistBackup] 知识库 {kbId} 恢复成功");
+                    RagLog.WriteLine($"[AlistBackup] 知识库 {kbId} 恢复成功");
                 }
 
                 // 8. 清理临时文件
@@ -835,13 +835,13 @@ namespace RagSystem.Backup
                 result.Message = $"全库批量恢复完成: {successCount}/{result.Results.Count} 个知识库成功，耗时 {sw.Elapsed.TotalSeconds:F1}s";
                 result.ElapsedSeconds = sw.Elapsed.TotalSeconds;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"全库批量恢复失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
 
             return result;
@@ -860,7 +860,7 @@ namespace RagSystem.Backup
             {
                 var config = ConfigManager.Instance.Config.Service;
                 var kbs = KnowledgeBaseManager.Instance.ListKnowledgeBases();
-                Console.WriteLine($"[AlistBackup] 创建全库统一备份包，共 {kbs.Count} 个知识库");
+                RagLog.WriteLine($"[AlistBackup] 创建全库统一备份包，共 {kbs.Count} 个知识库");
 
                 var timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 var zipFileName = $"backup_all_{timestamp}.zip";
@@ -950,7 +950,7 @@ namespace RagSystem.Backup
                 var zipHash = ComputeFileHash(tempZipPath);
                 var zipSize = new FileInfo(tempZipPath).Length;
 
-                Console.WriteLine($"[AlistBackup] 全库备份包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
+                RagLog.WriteLine($"[AlistBackup] 全库备份包创建完成，大小: {zipSize / 1024.0 / 1024.0:F2} MB，SHA256: {zipHash}");
 
                 // 上传到 Alist
                 var remotePath = $"{config.AlistBackupRemotePath}/{config.AlistBackupStorageName}/all/{DateTime.Now:yyyy-MM-dd}/{zipFileName}";
@@ -977,13 +977,13 @@ namespace RagSystem.Backup
                 result.ZipSize = zipSize;
                 result.RemotePath = remotePath;
 
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
             }
             catch (Exception ex)
             {
                 result.Success = false;
                 result.Message = $"全库备份失败: {ex.Message}";
-                Console.WriteLine($"[AlistBackup] {result.Message}");
+                RagLog.WriteLine($"[AlistBackup] {result.Message}");
                 if (!string.IsNullOrEmpty(tempZipPath) && File.Exists(tempZipPath))
                 {
                     File.Delete(tempZipPath);
@@ -1048,7 +1048,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 列出全库备份失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 列出全库备份失败: {ex.Message}");
             }
 
             return backups;
@@ -1080,13 +1080,13 @@ namespace RagSystem.Backup
                     }
                     
                     // 目录不存在，创建它
-                    Console.WriteLine($"[AlistBackup] 创建目录: {currentPath}");
+                    RagLog.WriteLine($"[AlistBackup] 创建目录: {currentPath}");
                     await AlistApiCall("fs/mkdir", new { path = currentPath });
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 创建目录失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 创建目录失败: {ex.Message}");
             }
         }
 
@@ -1102,7 +1102,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 加载备份状态失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 加载备份状态失败: {ex.Message}");
             }
             return new BackupState();
         }
@@ -1116,7 +1116,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 保存备份状态失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 保存备份状态失败: {ex.Message}");
             }
         }
 
@@ -1232,7 +1232,7 @@ namespace RagSystem.Backup
                     // 持久化到 config.json
                     config.AlistToken = token;
                     ConfigManager.Instance.SaveConfigPublic();
-                    Console.WriteLine($"[AlistBackup] 通过用户名/密码自动获取 Token 成功");
+                    RagLog.WriteLine($"[AlistBackup] 通过用户名/密码自动获取 Token 成功");
                     return (true, token, "Token 获取成功并已保存");
                 }
 
@@ -1261,7 +1261,7 @@ namespace RagSystem.Backup
             {
                 var (ok, token, msg) = await LoginAndGetTokenAsync();
                 if (ok) return token;
-                Console.WriteLine($"[AlistBackup] 自动获取 Token 失败: {msg}");
+                RagLog.WriteLine($"[AlistBackup] 自动获取 Token 失败: {msg}");
             }
 
             return "";
@@ -1326,7 +1326,7 @@ namespace RagSystem.Backup
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    Console.WriteLine($"[AlistBackup] 上传失败: {response.StatusCode} - {responseJson}");
+                    RagLog.WriteLine($"[AlistBackup] 上传失败: {response.StatusCode} - {responseJson}");
                     return false;
                 }
 
@@ -1337,7 +1337,7 @@ namespace RagSystem.Backup
                     if (respObj.TryGetProperty("code", out var codeEl) && codeEl.GetInt32() != 200)
                     {
                         var msg = respObj.TryGetProperty("message", out var msgEl) ? msgEl.GetString() : "未知错误";
-                        Console.WriteLine($"[AlistBackup] 上传业务失败: code={codeEl.GetInt32()}, message={msg}");
+                        RagLog.WriteLine($"[AlistBackup] 上传业务失败: code={codeEl.GetInt32()}, message={msg}");
                         return false;
                     }
                 }
@@ -1346,12 +1346,12 @@ namespace RagSystem.Backup
                     // JSON 解析失败时忽略，以 HTTP 状态码为准
                 }
 
-                Console.WriteLine($"[AlistBackup] 上传成功: {remotePath}");
+                RagLog.WriteLine($"[AlistBackup] 上传成功: {remotePath}");
                 return true;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 上传异常: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 上传异常: {ex.Message}");
                 return false;
             }
         }
@@ -1380,7 +1380,7 @@ namespace RagSystem.Backup
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    Console.WriteLine($"[AlistBackup] 获取下载链接失败: {responseJson}");
+                    RagLog.WriteLine($"[AlistBackup] 获取下载链接失败: {responseJson}");
                     return false;
                 }
 
@@ -1388,14 +1388,14 @@ namespace RagSystem.Backup
                 if (!jsonElement.TryGetProperty("data", out var data) ||
                     !data.TryGetProperty("raw_url", out var rawUrlElement))
                 {
-                    Console.WriteLine("[AlistBackup] 响应中未找到 raw_url");
+                    RagLog.WriteLine("[AlistBackup] 响应中未找到 raw_url");
                     return false;
                 }
 
                 var downloadUrl = rawUrlElement.GetString();
                 if (string.IsNullOrEmpty(downloadUrl))
                 {
-                    Console.WriteLine("[AlistBackup] 下载链接为空");
+                    RagLog.WriteLine("[AlistBackup] 下载链接为空");
                     return false;
                 }
 
@@ -1408,7 +1408,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 下载异常: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 下载异常: {ex.Message}");
                 return false;
             }
         }
@@ -1430,7 +1430,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 删除异常: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 删除异常: {ex.Message}");
                 return false;
             }
         }
@@ -1484,7 +1484,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 加载知识库 {kbId} 备份状态失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 加载知识库 {kbId} 备份状态失败: {ex.Message}");
             }
             return new BackupState();
         }
@@ -1505,7 +1505,7 @@ namespace RagSystem.Backup
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[AlistBackup] 保存知识库 {kbId} 备份状态失败: {ex.Message}");
+                RagLog.WriteLine($"[AlistBackup] 保存知识库 {kbId} 备份状态失败: {ex.Message}");
             }
         }
 
@@ -1641,7 +1641,7 @@ namespace RagSystem.Backup
                 {
                     lastException = ex;
                     int delayMs = (int)Math.Pow(2, Math.Min(attempt, 6)) * 50 + Random.Shared.Next(0, 50);
-                    Console.WriteLine($"[AlistBackup] ⚠️ 复制文件被锁定，{delayMs}ms 后重试 ({attempt + 1}/{maxRetries}): {Path.GetFileName(sourcePath)}");
+                    RagLog.WriteLine($"[AlistBackup] ⚠️ 复制文件被锁定，{delayMs}ms 后重试 ({attempt + 1}/{maxRetries}): {Path.GetFileName(sourcePath)}");
                     Thread.Sleep(delayMs);
                 }
             }
